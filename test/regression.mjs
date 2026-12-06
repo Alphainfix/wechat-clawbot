@@ -4249,6 +4249,35 @@ function check(name, ok, detail) {
     r = fakeRes();
     await perm.handlePermissionAction("settings", post({}), r, async () => { throw new Error("boom"); }, "darwin");
     check("电脑权限 buttons: a failure inside is an answer with a reason, not an empty error", r.status === 500 && /boom/.test(r.body.message), JSON.stringify(r.body));
+    // 重启 DSH: Full Disk Access reaches a running DSH only once it restarts, and a DSH launchd runs is
+    // held against DeepSeek Harness.app too — quitting the desktop app does not restart it.
+    {
+      const job = { XPC_SERVICE_NAME: "local.wechat-clawbot.web" };
+      const dshApp = { kind: "app", path: "/Applications/DeepSeek Harness.app", name: "DeepSeek Harness", file: "DeepSeek Harness.app", signing: "developer", dsh: true, via: "system" };
+      const r1 = perm.howToRelaunch(dshApp, job, 501);
+      const r2 = perm.howToRelaunch(dshApp, { XPC_SERVICE_NAME: "application.com.deepseek.dsh.686335511.686335517" }, 501);
+      const r3 = perm.howToRelaunch({ kind: "app", path: "/System/Applications/Utilities/Terminal.app", name: "Terminal", file: "Terminal.app", signing: "apple", dsh: false, via: "system" }, { XPC_SERVICE_NAME: "0" }, 501);
+      const r4 = perm.howToRelaunch(dshApp, { XPC_SERVICE_NAME: "x; rm -rf ~" }, 501);
+      check("重启 DSH: a launchd job is restarted by its own label; the desktop app's own label means the desktop app; a shell or an odd label, by hand",
+        r1.kind === "launchd" && r1.label === "local.wechat-clawbot.web" && r1.command === "launchctl kickstart -k gui/501/local.wechat-clawbot.web"
+          && r2.kind === "desktop" && r3.kind === "other" && r4.kind === "desktop", JSON.stringify([r1, r2, r3, r4]));
+      const asked = [];
+      const detached = (cmd, args) => asked.push([cmd, ...args].join(" "));
+      let rr = fakeRes();
+      await perm.handleRelaunch(post({ origin: "http://evil.example:3080", host: "evil.example:3080" }), rr, "darwin", job, detached);
+      const foreign = rr.status === 403;
+      rr = fakeRes();
+      await perm.handleRelaunch(get({}), rr, "darwin", job, detached);
+      const notPost = rr.status === 405;
+      rr = fakeRes();
+      await perm.handleRelaunch(post({}), rr, "darwin", { XPC_SERVICE_NAME: "application.com.deepseek.dsh.1.2" }, detached);
+      const notJob = rr.status === 409 && /手动重启/.test(rr.body.message);
+      check("重启 DSH: only the card's own JSON POST, and only for a DSH launchd runs", foreign && notPost && notJob && asked.length === 0, JSON.stringify(asked));
+      rr = fakeRes();
+      await perm.handleRelaunch({ ...post({}), body: { label: "com.apple.Finder" } }, rr, "darwin", job, detached);
+      check("重启 DSH: asks launchd to restart this process's own job, never one from the request",
+        rr.status === 200 && asked.length === 1 && asked[0] === `/bin/launchctl kickstart -k gui/${process.getuid()}/local.wechat-clawbot.web`, JSON.stringify(asked));
+    }
     perm.resetPermissionCaches();
   }
 
@@ -4301,6 +4330,17 @@ function check(name, ok, detail) {
     const t6 = permissionHint({ platform: "darwin", launcher: { kind: "unknown", reason: "x" }, fullDisk: "granted", fullDiskHere: "granted" }, true);
     check("card words: granted — says to whom; a DSH started before the grant needs one restart for its own file tools",
       /完全磁盘访问权限已开（开给了「终端」（Terminal））/.test(t5) && /重启一次 DSH/.test(t5) && /^完全磁盘访问权限已开：/.test(t6) && !/重启/.test(t6), `${t5} | ${t6}`);
+    const dshApp = { kind: "app", path: "/Applications/DeepSeek Harness.app", name: "DeepSeek Harness", file: "DeepSeek Harness.app", signing: "developer", dsh: true };
+    const t5a = permissionHint({ platform: "darwin", launcher: dshApp, fullDisk: "granted", fullDiskHere: "denied",
+      relaunch: { kind: "launchd", label: "local.wechat-clawbot.web", command: "launchctl kickstart -k gui/501/local.wechat-clawbot.web" } }, true);
+    const t5b = permissionHint({ platform: "darwin", launcher: dshApp, fullDisk: "granted", fullDiskHere: "denied", relaunch: { kind: "desktop" } }, true);
+    const t5c = permissionHint({ platform: "darwin", launcher: whale, fullDisk: "granted", fullDiskHere: "denied", relaunch: { kind: "other" } }, true);
+    check("card words: granted before a restart — a launchd DSH says the desktop app will not restart it and points at 重启 DSH (and the command); "
+      + "DSH Desktop: ⌘Q and reopen; the whale: its own restart; Terminal: Ctrl+C there",
+      /后台服务（launchd 的 local\.wechat-clawbot\.web）/.test(t5a) && /退出再打开 DSH 桌面版不会重启它/.test(t5a) && /点下面「重启 DSH」/.test(t5a)
+        && /launchctl kickstart -k gui\/501\/local\.wechat-clawbot\.web/.test(t5a)
+        && /退出 DSH 桌面版（⌘Q）再打开/.test(t5b) && /用小鲸鱼重启一次 DSH/.test(t5c) && /在「终端」（Terminal）里停掉 DSH（Ctrl\+C）再运行一次/.test(t5),
+      `${t5a} | ${t5b} | ${t5c} | ${t5}`);
     const t7 = permissionHint({ platform: "darwin", launcher: terminal, fullDisk: "unknown" }, true);
     check("card words: when the probe has no answer, it still names the program to open it for",
       /查不出「完全磁盘访问权限」开没开/.test(t7) && /要开就开给启动 DSH 的程序「终端」（Terminal）/.test(t7) && !/文件夹都不在/.test(t7), t7);
@@ -4333,7 +4373,7 @@ function check(name, ok, detail) {
       && /const pressPermission = async \(url, done\) => \{\s*if \(permPressing\.current\) return;\s*permPressing\.current = true;[\s\S]{0,400}fetch\(url, \{ method: "POST", headers: \{ "content-type": "application\/json" \}/.test(clientSrc)
       && /registerPermissionRoutes\(ctx\);/.test(readFileSync(join(ROOT, "src/index.ts"), "utf-8")));
   check("电脑权限: the row looks again soon after a look got nothing back (a refusal keeps the pace of the last answer), shows only the newest answer, and drops a button's words once nothing is left to do",
-    /if \(d !== null\) waiting = d\.platform === "darwin" && d\.fullDisk !== "granted";\s*timer = setTimeout\(tick, retry \? 5000 : waiting \? 4000 : 60000\);/.test(clientSrc)
+    /if \(d !== null\) waiting = d\.platform === "darwin" && \(d\.fullDisk !== "granted" \|\| d\.fullDiskHere === "denied"\);\s*timer = setTimeout\(tick, retry \? 5000 : waiting \? 4000 : 60000\);/.test(clientSrc)
       && /const lost = noAnswer\(e\);\s*setPerm\(lost\);\s*next\(null, lost\.status !== 403\);/.test(clientSrc)
       && /if \(!alive \|\| n <= shown\) return false;/.test(clientSrc)
       && /permButtons\.length > 0 && permAction !== null && permAction\.text/.test(clientSrc));

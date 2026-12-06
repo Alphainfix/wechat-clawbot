@@ -89,7 +89,7 @@ startMonitor: no bound account; waiting for `clawbot login`
 | 微信通道已连接 | 日志里的 `monitor started baseUrl=https://ilinkai.weixin.qq.com` | 有这一行 |
 | 网页能加载 | 用带 token 的地址打开（见下） | 不是「Failed to load plugins」 |
 | 设置卡片可用 | 「插件」→ wechat-clawbot → 微信 Bot | 卡片能展开，字段能修改 |
-| 电脑权限（macOS） | 卡片第一行「电脑权限」 | 写着「完全磁盘访问权限已开」。没开时卡片标题下有一行橙色提示，照那一行做：macOS 把 bot 读文件的授权算在**启动 DSH 的程序**头上（终端、DSH 桌面版、小鲸鱼……；由 launchd 直接运行时是 DSH 自己的 node），卡片直接问系统认出是哪个，点「打开设置」，在「完全磁盘访问权限」列表里把它打开（要管理员确认一次：触控 ID 或登录密码）；提示要退出时点「以后」，别点「退出并重新打开」。Windows 一般不用这一步，开着「文件夹限制访问」（勒索软件防护）时这一行会说怎么放行 |
+| 电脑权限（macOS） | 卡片第一行「电脑权限」 | 写着「完全磁盘访问权限已开」。没开时卡片标题下有一行橙色提示，照那一行做：macOS 把 bot 读文件的授权算在**启动 DSH 的程序**头上（终端、DSH 桌面版、小鲸鱼……；由 launchd 直接运行时是 DSH 自己的 node），卡片直接问系统认出是哪个，点「打开设置」，在「完全磁盘访问权限」列表里把它打开（要管理员确认一次：触控 ID 或登录密码）；提示要退出时点「以后」，别点「退出并重新打开」。开好后如果这一行接着说「DSH 是在开之前启动的」，就照它说的重启一次 DSH：macOS 只在进程重新启动后才把权限给它，bot 跑的命令马上能用，DSH 自己的读文件工具要等重启。**DSH 由 launchd 在后台运行时（`launchctl submit`、LaunchAgent），它的权限同样算在「DeepSeek Harness」头上，但退出再打开桌面版不会重启它**；卡片这时有「重启 DSH」按钮（等于 `launchctl kickstart -k gui/$(id -u)/<它的 label>`），网页断开几秒后刷新即可。Windows 一般不用这一步，开着「文件夹限制访问」（勒索软件防护）时这一行会说怎么放行 |
 | **真实发一条消息** | 让用户在微信里发「在吗」 | **几秒内收到回复** |
 | **真实设一个提醒** | 让用户设一个两分钟后的提醒 | **提醒出现在微信里**，而不只是出现在网页里 |
 | 能听没带文字的语音（可选，1.4.0 起） | 启动约 8 秒后日志里的 `voice: without WeChat's transcript -> …` | 箭头后面是 `DSH's speech recognition` 或 `this Mac's own models`。写着 `nothing can transcribe` 时，照第 6 节「语音没带文字时在本机转写」打开 DSH 的「语音输入」 |
@@ -442,6 +442,7 @@ legacy reminder schedule-7 carried over as schedule-3f2a9c1e-… (due 2026-10-01
 | 日志 `skipping profile bundle "wechat-clawbot": … incompatible with dsh …` | 版本门禁：插件声明的范围不包含当前 DSH 版本。本插件声明支持 0.1.7 到 0.2.x（`^0.1.7-rc.1 \|\| ^0.2.0-rc.1`）；DSH 更旧或更新时要先换 DSH 版本 |
 | 网页只剩「Failed to load plugins」，下面列着 `pending (waiting for service: X)` | 某个插件（不一定是本插件）的浏览器端依赖了当前版本没有的服务 X。升级或禁用那个插件 |
 | 网页只有一行 401 文本 | 打开时没带 token，不是故障，见第 4 节 |
+| （macOS）「完全磁盘访问权限」里已经打开了 DeepSeek Harness，bot 还是读不到「下载」「桌面」这些文件夹里的文件；卡片写着「DSH 是在开之前启动的」 | 正在跑 bot 的 DSH 是开权限之前启动的，还没重启。常见于 DSH 由 launchd 在后台运行（比如 agent 用 `launchctl submit` 拉起的 `dsh web`）：它和桌面版是两个进程，点「退出并重新打开」只重启了桌面版。点卡片「电脑权限」那一行的「重启 DSH」，或者运行 `launchctl kickstart -k gui/$(id -u)/<label>`（label 用 `launchctl list \| grep -i -E 'dsh\|clawbot'` 找）。验证：日志里出现 `permissions: full disk access granted` |
 | （macOS）bot 读文件的命令卡住；或者 Mac 上反复弹「……想访问"下载"文件夹中的文件」这类窗口，名字是终端或别的程序 | 没给启动 DSH 的程序开「完全磁盘访问权限」：每个受保护的文件夹（下载、桌面、文稿、照片图库……）都要有人在 Mac 前点「允许」，没人点命令就一直等。看卡片「电脑权限」那一行，照着开一次。启动 DSH 的程序没有正式签名时（比如自己编译的、Homebrew 的 node），它每更新一次就要再开一次 |
 | `POST` 某个接口回 405 | 那条路由根本没有注册（401 才是「路由在，但没通过认证」） |
 | DSH 重启或插件重载时正好收着几条微信，有一条没回（1.4.0 及更早） | 旧版先记下「读到哪了」再处理这一批消息，处理到一半进程退出，这一批剩下的就跳过了，手机上显示已发出、bot 这边也没有记录。1.4.1 起处理完一批才记进度，重启后这一批会再收一次，已经处理过的按消息编号跳过（记着最近 500 条，`<state>/openclaw-weixin/accounts/<账号>.sync.json.seen.json`） |

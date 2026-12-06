@@ -147,20 +147,33 @@ export class Onboarding {
       let granted = false;
       let detail = "还没开「完全磁盘访问权限」。";
       let name = "启动 DSH 的那个程序";
+      let stale = false;
       try {
         const status = await (this.deps.permissions ?? (() => permissionStatus()))();
-        granted = status.fullDisk === "granted";
+        // Granted, but this DSH started before that: its own file tools get the access only after a restart.
+        stale = status.fullDisk === "granted" && status.fullDiskHere === "denied";
+        granted = status.fullDisk === "granted" && !stale;
         const launcher = status.launcher as { kind?: string; name?: string; localName?: string } | undefined;
         if (launcher !== undefined && launcher.kind !== "unknown" && typeof launcher.name === "string") name = `「${launcher.localName ?? launcher.name}」`;
         if (granted) detail = `${name}已经有「完全磁盘访问权限」。`;
+        else if (stale) {
+          const relaunch = status.relaunch as { kind?: string; label?: string } | undefined;
+          detail = `权限已经开了，但 DSH 是在开之前启动的，要重启一次才全部生效：${
+            relaunch?.kind === "launchd"
+              ? `它是后台服务（${relaunch.label}），退出 DSH 桌面版不会重启它，要在卡片「电脑权限」那一行点「重启 DSH」`
+              : relaunch?.kind === "desktop" ? "退出 DSH 桌面版（⌘Q）再打开" : "停掉 DSH 再启动一次"
+          }。重启时我会断开几秒。`;
+        }
         else if (status.fullDisk !== "denied") detail = "查不出「完全磁盘访问权限」开了没有，卡片上「电脑权限」那一行写着。";
       } catch (err) {
         detail = `没查成（${String((err as Error).message ?? err).slice(0, 80)}）。`;
       }
       push(
         "files", "文件权限", "让我能读这台电脑上的文件", granted, detail,
-        `${where}，在「电脑权限」那一行点「打开设置」，在「完全磁盘访问权限」的列表里把${name}的开关打开（要输电脑密码或按指纹）。`
-        + "不开也能用，只是我读「下载」「桌面」「文稿」这些文件夹时，电脑会一次次弹窗要人点允许，没人点我就一直等。",
+        stale
+          ? `照上面说的重启一次 DSH（${where}，「电脑权限」那一行也写着怎么做）。重启后用户再说「好了」，你再查一次。`
+          : `${where}，在「电脑权限」那一行点「打开设置」，在「完全磁盘访问权限」的列表里把${name}的开关打开（要输电脑密码或按指纹）。`
+            + "不开也能用，只是我读「下载」「桌面」「文稿」这些文件夹时，电脑会一次次弹窗要人点允许，没人点我就一直等。",
       );
     }
 

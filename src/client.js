@@ -80,6 +80,7 @@ window.__ModuleLoader__.load({
     const PERMISSIONS_URL = "/plugins/clawbot/permissions";
     const PERMISSIONS_SETTINGS_URL = "/plugins/clawbot/permissions/open-settings";
     const PERMISSIONS_REVEAL_URL = "/plugins/clawbot/permissions/reveal";
+    const PERMISSIONS_RELAUNCH_URL = "/plugins/clawbot/permissions/relaunch";
 
     const cls = (n) => `clawbot-${n}`;
     const S = {
@@ -416,6 +417,29 @@ window.__ModuleLoader__.load({
      * waits for someone to click. System Settings' words are quoted as they read
      * in Chinese (「完全磁盘访问权限」, 「以后」).
      */
+    /**
+     * Full Disk Access reaches a running process only once it starts again, so a DSH started
+     * before the grant needs one restart — and the right one: DSH run by launchd is held against
+     * DeepSeek Harness.app too, yet quitting the desktop app leaves it running as it was.
+     */
+    function restartHint(p) {
+      const r = p.relaunch || { kind: "other" };
+      const l = p.launcher || { kind: "unknown" };
+      if (r.kind === "launchd") {
+        return `DSH 是在开之前启动的，它自己的读文件工具要重启一次 DSH 才用得上（bot 跑的命令已经可以了）。`
+          + `这个 DSH 是后台服务（launchd 的 ${r.label}），退出再打开 DSH 桌面版不会重启它：点下面「重启 DSH」，`
+          + `网页会断开几秒，之后刷新这一页（也可以在终端运行 ${r.command}）`;
+      }
+      const how = r.kind === "desktop"
+        ? "退出 DSH 桌面版（⌘Q）再打开"
+        : l.kind === "app" && /小鲸鱼|Whale/i.test(`${l.name} ${l.file || ""}`)
+          ? "用小鲸鱼重启一次 DSH"
+          : l.kind === "app" && l.dsh !== true
+            ? `在${starterName(l) || "启动它的程序"}里停掉 DSH（Ctrl+C）再运行一次`
+            : "停掉 DSH 再启动一次";
+      return `DSH 是在开之前启动的，它自己的读文件工具要重启一次 DSH 才用得上（bot 跑的命令已经可以了）：${how}`;
+    }
+
     function permissionHint(p, here) {
       if (p === null) return "读取中…";
       if (p.unreachable === true) return unreachableText(p);
@@ -443,7 +467,7 @@ window.__ModuleLoader__.load({
       const unstable = who !== null && unsigned ? `${who}没有正式签名：它每更新一次，macOS 就当它是新程序，要回这里再开一次` : null;
       if (p.fullDisk === "granted") {
         const lines = [`完全磁盘访问权限已开${who ? `（开给了${who}）` : ""}：bot 读下载、桌面、文稿、照片图库都不会再弹窗`];
-        if (p.fullDiskHere === "denied") lines.push("DSH 是在开之前启动的，它自己的读文件工具要重启一次 DSH 才用得上（bot 跑的命令已经可以了）");
+        if (p.fullDiskHere === "denied") lines.push(restartHint(p));
         if (unstable) lines.push(unstable);
         return lines.join("。");
       }
@@ -594,7 +618,7 @@ window.__ModuleLoader__.load({
         const next = (d, retry) => {
           if (!alive || !open) return;
           if (timer !== null) clearTimeout(timer);
-          if (d !== null) waiting = d.platform === "darwin" && d.fullDisk !== "granted";
+          if (d !== null) waiting = d.platform === "darwin" && (d.fullDisk !== "granted" || d.fullDiskHere === "denied");
           timer = setTimeout(tick, retry ? 5000 : waiting ? 4000 : 60000);
         };
         const tick = () => {
@@ -609,7 +633,7 @@ window.__ModuleLoader__.load({
               if (!fresh()) return;
               setPerm(d);
               // Done once it is there: what a button said is about the way there.
-              if (d.platform === "darwin" && d.fullDisk === "granted") setPermAction((a) => (a && !a.busy ? null : a));
+              if (d.platform === "darwin" && d.fullDisk === "granted" && d.fullDiskHere !== "denied") setPermAction((a) => (a && !a.busy ? null : a));
               next(d);
             })
             .catch((e) => {
@@ -729,6 +753,13 @@ window.__ModuleLoader__.load({
             onClick: () => pressPermission(PERMISSIONS_REVEAL_URL, `已在访达中选中「${short}」，把它拖进列表就行`),
           }, `在访达中显示「${short}」`));
         }
+      }
+      if (perm !== null && perm.platform === "darwin" && perm.fullDisk === "granted" && perm.fullDiskHere === "denied"
+        && perm.relaunch && perm.relaunch.kind === "launchd") {
+        permButtons.push(h("button", {
+          key: "relaunch", type: "button", className: S.button, disabled: permBusy,
+          onClick: () => pressPermission(PERMISSIONS_RELAUNCH_URL, "正在重启 DSH，几秒后刷新这一页"),
+        }, "重启 DSH"));
       }
       if (perm !== null && perm.platform === "win32" && perm.folderGuard === "on") {
         permButtons.push(h("button", {
