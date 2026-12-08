@@ -21,7 +21,7 @@
  * protection, off unless turned on), which stops programs it does not trust
  * from creating or changing files in Documents, Pictures …
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
@@ -35,6 +35,7 @@ import { cardRequestAllowed, localRequest } from "./secretary.js";
 export const PERMISSIONS_PATH = "/plugins/clawbot/permissions";
 export const PERMISSIONS_SETTINGS_PATH = "/plugins/clawbot/permissions/open-settings";
 export const PERMISSIONS_REVEAL_PATH = "/plugins/clawbot/permissions/reveal";
+export const PERMISSIONS_RELAUNCH_PATH = "/plugins/clawbot/permissions/relaunch";
 
 // ------------------------------------------------------------------ programs
 
@@ -421,6 +422,55 @@ export function fullDiskSettingsUrl(release: string = os.release()): string {
     : "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
 }
 
+// ------------------------------------------------------------ restarting DSH
+
+/**
+ * How this DSH process gets restarted, which is what Full Disk Access needs
+ * before DSH's own file tools (read, glob, grep) have it: macOS gives the
+ * access to a running process only once it starts again. The bot's commands
+ * are new processes and have it at once.
+ *
+ * The trap: DSH run as a launchd job (`launchctl submit`, a LaunchAgent, the
+ * whale's) is held against DeepSeek Harness.app as well, so the card says
+ * "DeepSeek Harness" — and quitting and reopening the desktop app, which is
+ * what System Settings offers, leaves the job running as it was. launchd puts
+ * the job's label in XPC_SERVICE_NAME; an app opened from Finder or the Dock
+ * has "application.<bundle id>.…" there, and a shell "0".
+ *
+ * - launchd: the card can restart it itself (`launchctl kickstart -k`).
+ * - desktop: DSH Desktop runs it; quit DSH Desktop (⌘Q) and open it again.
+ * - other: started from a terminal or some other program; stop it and run it again.
+ */
+export type Relaunch =
+  | { kind: "launchd"; label: string; command: string }
+  | { kind: "desktop" }
+  | { kind: "other" };
+
+export function howToRelaunch(launcher: LauncherInfo, env: NodeJS.ProcessEnv = process.env, uid: number = process.getuid?.() ?? 501): Relaunch {
+  const label = env.XPC_SERVICE_NAME;
+  if (label !== undefined && label !== "" && label !== "0" && !label.startsWith("application.") && /^[\w.@-]+$/.test(label)) {
+    return { kind: "launchd", label, command: `launchctl kickstart -k gui/${uid}/${label}` };
+  }
+  if (launcher.kind === "app" && launcher.dsh === true && /DeepSeek Harness/.test(launcher.path)) return { kind: "desktop" };
+  return { kind: "other" };
+}
+
+/**
+ * Asks launchd to kill this job and start it again. Detached, in its own
+ * process group, and a moment after the answer has gone out: launchd's kill
+ * reaches this process and its group, not the launchctl that asked.
+ */
+export type Detached = (cmd: string, args: string[]) => void;
+const spawnDetached: Detached = (cmd, args) => {
+  setTimeout(() => {
+    try {
+      spawn(cmd, args, { detached: true, stdio: "ignore" }).unref();
+    } catch (err) {
+      logger.warn(`permissions: could not ask launchd to restart DSH: ${String(err).slice(0, 200)}`);
+    }
+  }, 500);
+};
+
 // --------------------------------------------------- Windows: Controlled folder access
 
 export type FolderGuard = "on" | "off" | "audit" | "unknown";
@@ -509,7 +559,8 @@ export async function permissionStatus(run: Runner = runProgram, platform: NodeJ
       logger.info(`permissions: full disk access ${fullDisk} (${who})`);
     }
     // `own`: what to add when the starter is unknown and DSH may hold the access itself.
-    return { ok: true, platform, launcher, fullDisk, fullDiskHere: probeFullDiskHere(), own: ownProgram() };
+    // `relaunch`: how to restart this DSH, for when the access came after it started (fullDiskHere denied).
+    return { ok: true, platform, launcher, fullDisk, fullDiskHere: probeFullDiskHere(), own: ownProgram(), relaunch: howToRelaunch(launcher) };
   }
   if (platform === "win32") {
     return { ok: true, platform, folderGuard: await readFolderGuard(run), program: process.execPath };
@@ -579,6 +630,27 @@ export async function handlePermissionAction(
   }
 }
 
+/**
+ * POST …/relaunch — the card's 重启 DSH, for a DSH launchd runs (howToRelaunch).
+ * The card's own request only; the job is the one this process belongs to,
+ * never one named in the request. The page loses DSH for a few seconds.
+ */
+export async function handleRelaunch(
+  req: IncomingMessage, res: ServerResponse, platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env, detached: Detached = spawnDetached,
+): Promise<void> {
+  if ((req.method ?? "GET") !== "POST") return reply(res, 405, { ok: false, message: "use POST" });
+  if (!cardRequestAllowed(req)) return reply(res, 403, { ok: false, message: "只接受设置卡片发来的请求" });
+  if (platform !== "darwin") return reply(res, 404, { ok: false, message: "只在 Mac 上用得到" });
+  const how = howToRelaunch({ kind: "unknown", reason: "" }, env);
+  if (how.kind !== "launchd") {
+    return reply(res, 409, { ok: false, message: "这个 DSH 不是 launchd 在运行，卡片没法替你重启：照上面那行说的手动重启一次" });
+  }
+  logger.info(`permissions: restarting DSH through launchd (${how.label}) for Full Disk Access (settings card)`);
+  reply(res, 200, { ok: true, label: how.label });
+  detached("/bin/launchctl", ["kickstart", "-k", `gui/${process.getuid?.() ?? 501}/${how.label}`]);
+}
+
 type WebServerLike = {
   register: (route: {
     kind: "exact";
@@ -601,6 +673,10 @@ export function registerPermissionRoutes(ctx: Context): void {
     scoped.effect(
       () => server.register({ kind: "exact", path: PERMISSIONS_REVEAL_PATH, handler: (req, res) => handlePermissionAction("reveal", req, res) }),
       "clawbot: permissions reveal route",
+    );
+    scoped.effect(
+      () => server.register({ kind: "exact", path: PERMISSIONS_RELAUNCH_PATH, handler: (req, res) => handleRelaunch(req, res) }),
+      "clawbot: permissions relaunch route",
     );
   });
   // Now, while whatever started DSH is still running above it, should the system not answer (see detectLauncher).

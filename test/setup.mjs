@@ -363,7 +363,7 @@ const neverHelper = { transcribe: async () => { throw new Error("the Mac's helpe
       tellOwner: async (text) => { if (over.sendFails?.()) throw new Error("not now"); told.push(text); },
       file,
       platform: over.platform ?? "darwin",
-      permissions: async () => ({ fullDisk: over.fullDisk ?? "denied", launcher: { kind: "app", name: "Terminal", localName: "终端" } }),
+      permissions: async () => ({ fullDisk: over.fullDisk ?? "denied", fullDiskHere: over.fullDiskHere, relaunch: over.relaunch, launcher: { kind: "app", name: "Terminal", localName: "终端" } }),
       usedBefore: () => over.usedBefore === true,
     });
     return { onboarding, told, file, config };
@@ -394,6 +394,16 @@ const neverHelper = { transcribe: async () => { throw new Error("the Mac's helpe
       doneLines.filter((l) => l.state === "done").map((l) => l.key).join() === "voice,files,model", JSON.stringify(doneLines.map((l) => [l.key, l.state])));
     check("one item left → a one-line list", /^第一次用，有一件事建议设置一下：称呼/.test(Onboarding.intro(doneLines)), Onboarding.intro(doneLines));
     check("nothing left → no list", Onboarding.intro(doneLines.map((l) => ({ ...l, state: "done" }))) === null);
+    // Granted after DSH started: not done until DSH restarts, and the way named is the one that restarts this DSH.
+    const stale = make({ fullDisk: "granted", fullDiskHere: "denied", relaunch: { kind: "launchd", label: "local.wechat-clawbot.web" } });
+    const staleFiles = (await stale.onboarding.lines()).find((l) => l.key === "files");
+    check("granted while DSH was running → still to do: restart DSH, a launchd one from the card's 重启 DSH (quitting the desktop app does not do it)",
+      staleFiles.state === "todo" && /要重启一次/.test(staleFiles.detail) && /local\.wechat-clawbot\.web/.test(staleFiles.detail)
+        && /退出 DSH 桌面版不会重启它/.test(staleFiles.detail) && /「重启 DSH」/.test(staleFiles.detail) && /重启一次 DSH/.test(staleFiles.how) && !/打开设置/.test(staleFiles.how),
+      JSON.stringify(staleFiles));
+    const staleDesktop = make({ fullDisk: "granted", fullDiskHere: "denied", relaunch: { kind: "desktop" } });
+    const desktopFiles = (await staleDesktop.onboarding.lines()).find((l) => l.key === "files");
+    check("…under DSH Desktop: quit it and open it again", desktopFiles.state === "todo" && /退出 DSH 桌面版（⌘Q）再打开/.test(desktopFiles.detail), desktopFiles.detail);
     const viaDsh = make({ speech: fakeSpeech("ready"), platform: "win32" });
     check("voice counts as done on Windows once DSH's recognizer is ready", (await viaDsh.onboarding.lines())[0].state === "done");
   }
