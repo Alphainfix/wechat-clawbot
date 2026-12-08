@@ -446,13 +446,52 @@ export type Relaunch =
   | { kind: "desktop" }
   | { kind: "other" };
 
-export function howToRelaunch(launcher: LauncherInfo, env: NodeJS.ProcessEnv = process.env, uid: number = process.getuid?.() ?? 501): Relaunch {
+/** The launchd job label this process carries, if it looks like one (not a shell's "0", not an app's "application.…"). */
+export function launchdLabel(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const label = env.XPC_SERVICE_NAME;
-  if (label !== undefined && label !== "" && label !== "0" && !label.startsWith("application.") && /^[\w.@-]+$/.test(label)) {
+  return label !== undefined && label !== "" && label !== "0" && !label.startsWith("application.") && /^[\w.@-]+$/.test(label) ? label : undefined;
+}
+
+/**
+ * `ownJob`: whether that job really runs this process (jobRunsThisProcess). A
+ * label is inherited by everything a job starts, and a job that starts DSH in a
+ * process group of its own (the whale does) is not one whose restart restarts DSH.
+ */
+export function howToRelaunch(launcher: LauncherInfo, env: NodeJS.ProcessEnv = process.env, uid: number = process.getuid?.() ?? 501, ownJob = true): Relaunch {
+  const label = launchdLabel(env);
+  if (label !== undefined && ownJob) {
     return { kind: "launchd", label, command: `launchctl kickstart -k gui/${uid}/${label}` };
   }
   if (launcher.kind === "app" && launcher.dsh === true && /DeepSeek Harness/.test(launcher.path)) return { kind: "desktop" };
   return { kind: "other" };
+}
+
+/**
+ * Whether the launchd job `label` is what runs this process, so that
+ * `launchctl kickstart -k` restarts DSH: this process is the job's own, or is
+ * in its process group (launchd starts a job as the leader of a group of its
+ * own, and ends the whole group when it kills the job). XPC_SERVICE_NAME
+ * alone does not say so: the whale is a LaunchAgent, and the DSH it starts
+ * carries the whale's label in a process group of its own — restarting that
+ * job restarts the whale and leaves DSH as it was. No answer counts as no.
+ */
+export async function jobRunsThisProcess(label: string, run: Runner = runProgram, uid: number = process.getuid?.() ?? 501, pid: number = process.pid): Promise<boolean> {
+  const [job, group] = await Promise.all([
+    run("/bin/launchctl", ["print", `gui/${uid}/${label}`], 3000),
+    run("/bin/ps", ["-o", "pgid=", "-p", String(pid)], 3000),
+  ]);
+  if (job.code !== 0 || group.code !== 0) return false;
+  const jobPid = Number(/^\tpid = (\d+)\s*$/m.exec(job.stdout)?.[1]);
+  const pgid = Number(group.stdout.trim());
+  if (!Number.isInteger(jobPid) || jobPid <= 0) return false;
+  return jobPid === pid || jobPid === pgid;
+}
+
+/** jobRunsThisProcess for the running DSH: what it answers holds for this process's lifetime. */
+let ownJobAnswer: { label: string; answer: Promise<boolean> } | undefined;
+function ownJob(label: string, run: Runner): Promise<boolean> {
+  if (ownJobAnswer?.label !== label) ownJobAnswer = { label, answer: jobRunsThisProcess(label, run) };
+  return ownJobAnswer.answer;
 }
 
 /**
@@ -544,6 +583,7 @@ export function resetPermissionCaches(): void {
   slots[LAUNCHER] = undefined;
   folderGuard = undefined;
   folderGuardPending = undefined;
+  ownJobAnswer = undefined;
 }
 
 // ---------------------------------------------------------------- routes
@@ -552,7 +592,8 @@ let lastAccess: Access | undefined;
 
 export async function permissionStatus(run: Runner = runProgram, platform: NodeJS.Platform = process.platform): Promise<Record<string, unknown>> {
   if (platform === "darwin") {
-    const [launcher, fullDisk] = await Promise.all([detectLauncher(run), probeFullDisk(run)]);
+    const label = launchdLabel();
+    const [launcher, fullDisk, runsUs] = await Promise.all([detectLauncher(run), probeFullDisk(run), label === undefined ? false : ownJob(label, run)]);
     if (fullDisk !== lastAccess) {
       lastAccess = fullDisk;
       const who = launcher.kind === "unknown" ? `starter unknown: ${launcher.reason}` : `${launcher.path}, ${launcher.via === "system" ? "asked macOS" : "from the process tree"}`;
@@ -560,7 +601,7 @@ export async function permissionStatus(run: Runner = runProgram, platform: NodeJ
     }
     // `own`: what to add when the starter is unknown and DSH may hold the access itself.
     // `relaunch`: how to restart this DSH, for when the access came after it started (fullDiskHere denied).
-    return { ok: true, platform, launcher, fullDisk, fullDiskHere: probeFullDiskHere(), own: ownProgram(), relaunch: howToRelaunch(launcher) };
+    return { ok: true, platform, launcher, fullDisk, fullDiskHere: probeFullDiskHere(), own: ownProgram(), relaunch: howToRelaunch(launcher, process.env, undefined, runsUs) };
   }
   if (platform === "win32") {
     return { ok: true, platform, folderGuard: await readFolderGuard(run), program: process.execPath };
@@ -638,13 +679,15 @@ export async function handlePermissionAction(
 export async function handleRelaunch(
   req: IncomingMessage, res: ServerResponse, platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env, detached: Detached = spawnDetached,
+  runsUs: (label: string) => Promise<boolean> = (label) => ownJob(label, runProgram),
 ): Promise<void> {
   if ((req.method ?? "GET") !== "POST") return reply(res, 405, { ok: false, message: "use POST" });
   if (!cardRequestAllowed(req)) return reply(res, 403, { ok: false, message: "只接受设置卡片发来的请求" });
   if (platform !== "darwin") return reply(res, 404, { ok: false, message: "只在 Mac 上用得到" });
-  const how = howToRelaunch({ kind: "unknown", reason: "" }, env);
+  const label = launchdLabel(env);
+  const how = howToRelaunch({ kind: "unknown", reason: "" }, env, undefined, label !== undefined && await runsUs(label));
   if (how.kind !== "launchd") {
-    return reply(res, 409, { ok: false, message: "这个 DSH 不是 launchd 在运行，卡片没法替你重启：照上面那行说的手动重启一次" });
+    return reply(res, 409, { ok: false, message: "这个 DSH 不是 launchd 直接运行的，卡片没法替你重启：照上面那行说的手动重启一次" });
   }
   logger.info(`permissions: restarting DSH through launchd (${how.label}) for Full Disk Access (settings card)`);
   reply(res, 200, { ok: true, label: how.label });

@@ -433,7 +433,7 @@ window.__ModuleLoader__.load({
       const how = r.kind === "desktop"
         ? "退出 DSH 桌面版（⌘Q）再打开"
         : l.kind === "app" && /小鲸鱼|Whale/i.test(`${l.name} ${l.file || ""}`)
-          ? "用小鲸鱼重启一次 DSH"
+          ? "在小鲸鱼的面板里点「重启服务」"
           : l.kind === "app" && l.dsh !== true
             ? `在${starterName(l) || "启动它的程序"}里停掉 DSH（Ctrl+C）再运行一次`
             : "停掉 DSH 再启动一次";
@@ -679,6 +679,14 @@ window.__ModuleLoader__.load({
       const models = (provider && provider.models) || [];
       const model = models.find((m) => m.id === v.model);
       const efforts = (model && model.efforts) || [];
+      // 派活 (dispatch_task) starts each task conversation on this model unless the
+      // owner names another for that task; empty = the web UI's default model. One select over every
+      // provider's models (a model id may hold a slash, so the value is the JSON pair).
+      const taskPair = (p, m) => JSON.stringify([p, m]);
+      const taskPicked = v.taskProvider && v.taskModel ? taskPair(v.taskProvider, v.taskModel) : "";
+      const taskProviderRow = providers.find((p) => p.id === v.taskProvider);
+      const taskModelRow = taskProviderRow ? (taskProviderRow.models || []).find((m) => m.id === v.taskModel) : undefined;
+      const taskEfforts = (taskModelRow && taskModelRow.efforts) || [];
 
       const openMemory = async () => {
         if (memoryOpen === "opening") return;
@@ -869,6 +877,57 @@ window.__ModuleLoader__.load({
             [["", "用模型默认"]]
               .concat(efforts.map((e) => [e.id, e.name === e.id ? e.id : `${e.name}（${e.id}）`])),
             efforts.length === 0,
+          ),
+        }),
+        Field({
+          label: "派活默认模型",
+          hint: catalogue === null
+            ? "读取模型清单…"
+            : "派活开新会话时用这个；派活时你说了别的模型，就用你说的那个。留空 = 网页的默认模型",
+          overridden: isSet("taskProvider") || isSet("taskModel"), disabled,
+          onReset: () => { clear("taskProvider"); clear("taskModel"); clear("taskEffort"); },
+          control: h(
+            "select",
+            {
+              className: S.input,
+              disabled: disabled || catalogue === null,
+              value: taskPicked,
+              onChange: (e) => {
+                // The depths belong to the model: a new model starts on its own default.
+                clear("taskEffort");
+                if (e.target.value === "") { clear("taskProvider"); clear("taskModel"); return; }
+                const pair = JSON.parse(e.target.value);
+                set("taskProvider", pair[0]);
+                set("taskModel", pair[1]);
+              },
+            },
+            h("option", { key: "default", value: "" }, "网页的默认模型"),
+            taskPicked !== "" && taskModelRow === undefined
+              ? h("option", { key: "unlisted", value: taskPicked }, `${v.taskProvider}/${v.taskModel}（不在模型清单里）`)
+              : null,
+            providers.map((p) => h(
+              "optgroup",
+              { key: p.id, label: `${p.name}（${p.id}）` },
+              (p.models || []).map((m) => h("option", { key: m.id, value: taskPair(p.id, m.id) }, m.name === m.id ? m.id : `${m.name}（${m.id}）`)),
+            )),
+          ),
+        }),
+        Field({
+          label: "派活思考等级",
+          hint: taskModelRow === undefined
+            ? "先选派活默认模型"
+            : taskEfforts.length === 0
+              ? "这个模型没有思考等级可选"
+              : `留空 = 用该模型默认${taskModelRow.defaultEffort ? `（${taskModelRow.defaultEffort}）` : ""}`,
+          overridden: isSet("taskEffort"), disabled,
+          onReset: () => clear("taskEffort"),
+          control: select(
+            v.taskEffort || "",
+            (next) => { if (next === "") clear("taskEffort"); else set("taskEffort", next); },
+            [["", "用模型默认"]]
+              .concat(v.taskEffort && !taskEfforts.some((e) => e.id === v.taskEffort) ? [[v.taskEffort, `${v.taskEffort}（不在这个模型的档位里）`]] : [])
+              .concat(taskEfforts.map((e) => [e.id, e.name === e.id ? e.id : `${e.name}（${e.id}）`])),
+            taskEfforts.length === 0 && !v.taskEffort,
           ),
         }),
         Field({

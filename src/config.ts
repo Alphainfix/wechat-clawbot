@@ -175,6 +175,19 @@ export interface ClawbotConfig {
   mcpBridge: boolean;
 
   /**
+   * The model a task's conversation runs on (dispatch_task, tasks.ts): a
+   * provider and model id as the web UI lists them, and an optional reasoning
+   * effort. Set on that conversation only. Both empty: the web UI's default
+   * model. Hot: read at each dispatch.
+   */
+  taskProvider: string;
+  taskModel: string;
+  taskEffort: string;
+  /** dispatch_task(agent: codex): the Codex model and effort; empty = Codex's own settings (~/.codex/config.toml). */
+  taskCodexModel: string;
+  taskCodexEffort: string;
+
+  /**
    * Codex peer tools for the WeChat bot (list/read/relay/progress). Off by
    * default: while off, neither the five tools nor any Codex guidance reaches
    * the model, so the feature costs nothing per request. Cold on purpose —
@@ -301,6 +314,11 @@ export const DEFAULT_CONFIG: ClawbotConfig = {
   voiceTranscribe: true,
   voiceLanguage: "zh-CN",
   mcpBridge: true,
+  taskProvider: "",
+  taskModel: "",
+  taskEffort: "",
+  taskCodexModel: "",
+  taskCodexEffort: "",
   codexPeer: false,
   codexTransport: "socket",
   claudePeer: true,
@@ -397,6 +415,11 @@ export function normalizeConfig(raw?: Partial<ClawbotConfig> | Record<string, un
     voiceLanguage: normalizeVoiceLanguage(r.voiceLanguage),
     mcpBridge:
       typeof r.mcpBridge === "boolean" ? r.mcpBridge : DEFAULT_CONFIG.mcpBridge,
+    taskProvider: typeof r.taskProvider === "string" ? r.taskProvider.trim() : DEFAULT_CONFIG.taskProvider,
+    taskModel: typeof r.taskModel === "string" ? r.taskModel.trim() : DEFAULT_CONFIG.taskModel,
+    taskEffort: typeof r.taskEffort === "string" ? r.taskEffort.trim() : DEFAULT_CONFIG.taskEffort,
+    taskCodexModel: typeof r.taskCodexModel === "string" ? r.taskCodexModel.trim() : DEFAULT_CONFIG.taskCodexModel,
+    taskCodexEffort: typeof r.taskCodexEffort === "string" ? r.taskCodexEffort.trim() : DEFAULT_CONFIG.taskCodexEffort,
     codexPeer:
       typeof r.codexPeer === "boolean" ? r.codexPeer : DEFAULT_CONFIG.codexPeer,
     codexTransport: r.codexTransport === "stdio" ? "stdio" : "socket",
@@ -507,6 +530,21 @@ export const BaseConfig = Schema.object({
   mcpBridge: Schema.boolean()
     .default(true)
     .description("开放 MCP 桥(/plugins/clawbot/mcp/*):让 Claude Code / Codex 列出/读取/驱动 DSH 会话,并通过 bot 给你发微信。只监听本机,而且每个请求都要 token"),
+  taskProvider: Schema.string()
+    .default("")
+    .description("派活(dispatch_task)开出来的会话用哪个模型:provider(网页模型列表里的那个名字)。和 taskModel 都空着就用网页的默认模型;只给那个会话选,不改默认"),
+  taskModel: Schema.string()
+    .default("")
+    .description("派活的会话用的模型 id(和 taskProvider 一起填)"),
+  taskEffort: Schema.string()
+    .default("")
+    .description("派活的会话的思考档位(可空,空着用模型自己的默认)"),
+  taskCodexModel: Schema.string()
+    .default("")
+    .description("派给 Codex 的活(dispatch_task 选 codex)用哪个模型。空着用 Codex 自己的设置(~/.codex/config.toml)"),
+  taskCodexEffort: Schema.string()
+    .default("")
+    .description("派给 Codex 的活的思考档位(low / medium / high / xhigh)。空着用 Codex 自己的设置"),
   codexPeer: Schema.boolean()
     .default(false)
     .description("【改动会重启微信监听】让微信 bot 查看 Codex 项目/会话、转发消息和查询进度(默认关)。关着时这几个工具不发给模型,不占 token"),
@@ -636,6 +674,12 @@ export const HOT_FIELDS = new Set<keyof ClawbotConfig>([
   "voiceLanguage",
   "stripEmoji",
   "mcpBridge",
+  // Read at each dispatch (tasks.ts).
+  "taskProvider",
+  "taskModel",
+  "taskEffort",
+  "taskCodexModel",
+  "taskCodexEffort",
   "maxImageEdge",
   "imageQuality",
   "compressThresholdBytes",

@@ -28,6 +28,7 @@ import { registerSubagentModelPolicy } from "./subagent-model.js";
 import { registerModelsRoute } from "./models-route.js";
 import { registerMcpRoutes } from "./mcp-route.js";
 import { registerOwnerNotifyTool } from "./owner-notify.js";
+import { onTaskSessionEvent, registerReportTaskTool, REPORT_TOOL, resumeCodexTasks, resumeDshTasks, taskTable } from "./tasks.js";
 import { CalendarHelper, HELPER_NAME, registerCalendarStatusRoute } from "./mac-calendar.js";
 import { AlarmService, registerCardRoutes } from "./mac-alarms.js";
 import { CodexPeer } from "./codex-peer.js";
@@ -47,6 +48,7 @@ import {
   type ResolvedWeixinAccount,
 } from "./ilink/auth/accounts.js";
 import { sendMessageWeixin } from "./ilink/messaging/send.js";
+import { raiseConnectAttemptTimeout } from "./ilink/api/api.js";
 import { stripEmoji, stripWechatCodes } from "./emoji.js";
 import { setLogLevel, logger } from "./ilink/util/logger.js";
 import { registerWorkspaceInstructionsFilter } from "./workspace-instructions.js";
@@ -75,6 +77,14 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
   const config = normalizeConfig(snapshotConfig(rawConfig));
   setLogLevel(config.logLevel);
   setBotAgent(config.botAgent);
+
+  // Node gives up on each of a server's addresses after 250–500 ms while
+  // connecting, and WeChat's server is often slower than that to answer: every
+  // reply was lost on such networks (issue #10). Only ever raised.
+  const attempt = raiseConnectAttemptTimeout();
+  if (attempt !== undefined && attempt.after !== attempt.before) {
+    logger.info(`network: connecting now waits up to ${attempt.after} ms per address (Node's default was ${attempt.before} ms)`);
+  }
 
   // Mutating `config` in place is what makes adoption work at all: bridge,
   // inbound, approvals and the tools each hold a reference to this same object
@@ -348,6 +358,17 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
   } catch (err) {
     logger.warn(`notify_wechat: registration failed: ${String(err).slice(0, 200)}`);
   }
+  // report_task for the conversations dispatch_task starts (tasks.ts), global like notify_wechat.
+  const taskDeps = { config, sendText, getAccount: () => currentAccount, backlog, table: () => taskTable() };
+  try {
+    registerReportTaskTool(ctx, taskDeps);
+    // Codex tasks whose run was going when DSH stopped (detached, so still going or ended meanwhile).
+    resumeCodexTasks(taskTable());
+    // DSH tasks a restart cut off (only right after DSH started; a plugin reload leaves them alone).
+    resumeDshTasks(ctx, taskDeps);
+  } catch (err) {
+    logger.warn(`${REPORT_TOOL}: registration failed: ${String(err).slice(0, 200)}`);
+  }
 
   // What the settings card shows under the calendar switch. No event content —
   // only whether it is on, the permission, and how many calendars it sees — so,
@@ -582,6 +603,19 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
     `cwd: ${effectiveCwd} (${config.cwd === undefined ? "host process directory, cwd not configured" : "from config"})`,
   );
   logger.info(`clawbot instance #${claim.id} active`);
+
+  // A task's turn that ends without a report is reported anyway (tasks.ts), only by the current instance.
+  (ctx.on as unknown as (name: string, cb: (session: { id: unknown }, event: { type: string; data?: unknown }) => void) => unknown)(
+    "session/event",
+    (session, event) => {
+      if (!claim.isCurrent()) return;
+      try {
+        onTaskSessionEvent(ctx, taskDeps, session, event);
+      } catch (err) {
+        logger.warn(`tasks: session event: ${String(err).slice(0, 160)}`);
+      }
+    },
+  );
   if (config.autoStart) {
     void claim.ready.then(() => {
       if (claim.isCurrent()) startMonitor();

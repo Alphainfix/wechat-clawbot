@@ -161,7 +161,8 @@ export class Onboarding {
           detail = `权限已经开了，但 DSH 是在开之前启动的，要重启一次才全部生效：${
             relaunch?.kind === "launchd"
               ? `它是后台服务（${relaunch.label}），退出 DSH 桌面版不会重启它，要在卡片「电脑权限」那一行点「重启 DSH」`
-              : relaunch?.kind === "desktop" ? "退出 DSH 桌面版（⌘Q）再打开" : "停掉 DSH 再启动一次"
+              : relaunch?.kind === "desktop" ? "退出 DSH 桌面版（⌘Q）再打开"
+                : /小鲸鱼|Whale/i.test(launcher?.name ?? "") ? "在小鲸鱼的面板里点「重启服务」" : "停掉 DSH 再启动一次"
           }。重启时我会断开几秒。`;
         }
         else if (status.fullDisk !== "denied") detail = "查不出「完全磁盘访问权限」开了没有，卡片上「电脑权限」那一行写着。";

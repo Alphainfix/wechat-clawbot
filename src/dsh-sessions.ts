@@ -16,6 +16,7 @@
  * with `ctx.get` rather than injected: a composition without them degrades to
  * "live agents only" instead of refusing to load.
  */
+import fs from "node:fs";
 import path from "node:path";
 
 import type { Context } from "@deepseek-ai/cordis";
@@ -233,6 +234,84 @@ export async function sendToDshSession(
     `dsh send: ${running ? "steered" : "followed up"} ${text.length} chars into ${sessionId}${woke ? " (woken)" : ""}`,
   );
   return { ok: true, delivered: running ? "steered" : "followup", woke, agent, before };
+}
+
+/**
+ * The parts of the host's session controller (dsh-api-session-controller)
+ * used to start a conversation: the web UI's 新会话 and its rename.
+ *
+ * Not its `selectModel`: that one also saves the pick as the web UI's default
+ * model for every new conversation (agentDefaultModel.saveSelection); on
+ * 2026-11-21 the first run of /mcp/create changed the owner's default that
+ * way. The model is set on the new agent alone (DSH 0.2.2's `agent.model`).
+ * Not its `prompt` either: it needs the web RPC's source argument and failed
+ * without it; the first message goes in through sendToDshSession.
+ */
+type StartControllerLike = {
+  create?: (request: { cwd: string }) => Promise<{ sessionId: unknown }>;
+  rename?: (request: { sessionId: unknown; title: string }) => Promise<unknown>;
+};
+
+/** DSH 0.2.2's per-session model selection on an agent (bridge.ts uses it for the WeChat session). */
+type AgentModelLike = { model?: { select?: (selection: { provider: string; model: string; reasoningEffort?: string }) => void } };
+
+export type StartSessionResult =
+  | { ok: true; sessionId: string; done: string[] }
+  | { ok: false; status: number; message: string; sessionId?: string };
+
+/**
+ * A new conversation in folder `cwd`, started the way the web UI's 新会话
+ * starts one, with its own model (set on that conversation only), a title, and
+ * a first message (source `kind`). For work that runs in a conversation of its
+ * own: the MCP create route and dispatch_task (tasks.ts).
+ * `status` on a failure is what an HTTP caller would answer.
+ */
+export async function startDshSession(
+  ctx: Context,
+  opts: { cwd: string; title?: string; text?: string; provider?: string; model?: string; reasoningEffort?: string; kind: string },
+): Promise<StartSessionResult> {
+  let isDir = false;
+  try {
+    isDir = path.isAbsolute(opts.cwd) && fs.statSync(opts.cwd).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) return { ok: false, status: 400, message: `「${opts.cwd}」不是一个已有的文件夹（要绝对路径）` };
+  if ((opts.provider === undefined) !== (opts.model === undefined)) {
+    return { ok: false, status: 400, message: "provider 和 model 要么都给，要么都不给" };
+  }
+  let controller: StartControllerLike | undefined;
+  try {
+    controller = ctx.get("sessionController") as StartControllerLike | undefined;
+  } catch {
+    controller = undefined;
+  }
+  if (typeof controller?.create !== "function") {
+    return { ok: false, status: 501, message: "这个 DSH 没有 sessionController.create，开不了新会话" };
+  }
+  const created = await controller.create({ cwd: opts.cwd });
+  const sessionId = String(created.sessionId);
+  const done: string[] = [];
+  if (opts.provider !== undefined && opts.model !== undefined) {
+    // This conversation only: the web UI's default model stays as the owner set it.
+    const agent = ctx.agents.get(SessionId(sessionId)) as unknown as AgentModelLike | undefined;
+    if (typeof agent?.model?.select !== "function") {
+      return { ok: false, status: 501, sessionId, message: "会话开好了，但这个 DSH 不能只给一个会话选模型" };
+    }
+    agent.model.select({ provider: opts.provider, model: opts.model, ...(opts.reasoningEffort === undefined ? {} : { reasoningEffort: opts.reasoningEffort }) });
+    done.push("model");
+  }
+  if (opts.title !== undefined && typeof controller.rename === "function") {
+    await controller.rename({ sessionId: created.sessionId, title: opts.title });
+    done.push("title");
+  }
+  if (opts.text !== undefined) {
+    const sent = await sendToDshSession(ctx, sessionId, opts.text, { kind: opts.kind, wake: true });
+    if (!sent.ok) return { ok: false, status: 409, sessionId, message: sent.message };
+    done.push("message");
+  }
+  logger.info(`dsh start: new session ${sessionId} in ${opts.cwd}${done.length > 0 ? ` (${done.join(", ")})` : ""}`);
+  return { ok: true, sessionId, done };
 }
 
 // ---------------------------------------------------------------- the tools

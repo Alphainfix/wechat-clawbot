@@ -40,7 +40,7 @@ import { resolveStateDir } from "./ilink/storage/state-dir.js";
 import { logger } from "./ilink/util/logger.js";
 import { CodexProgressStore, type CodexProgressState } from "./codex-progress.js";
 import type { Backlog } from "./backlog.js";
-import { eventText, listDshSessions, readDshSession, sendToDshSession, TAIL_TEXT_CAP } from "./dsh-sessions.js";
+import { eventText, listDshSessions, readDshSession, sendToDshSession, startDshSession, TAIL_TEXT_CAP } from "./dsh-sessions.js";
 import { notifyOwner } from "./owner-notify.js";
 import { localRequest } from "./secretary.js";
 
@@ -181,7 +181,13 @@ function requireString(body: Record<string, unknown>, key: string): string {
 
 // --------------------------------------------------------------------- routes
 
+function optionalString(body: Record<string, unknown>, key: string): string | undefined {
+  const value = body[key];
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+}
+
 type Handlers = {
+  create: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
   sessions: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
   read: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
   sendMessage: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
@@ -199,6 +205,32 @@ function buildHandlers(ctx: Context, deps: McpRouteDeps): Handlers {
   const progress = deps.codexProgress ?? new CodexProgressStore();
 
   return {
+    /**
+     * A new conversation in folder `cwd`, started the way the web UI's 新会话
+     * starts one (the host's session controller), with its own model (set on
+     * that conversation only), a title, and a first message. For work that runs
+     * in a conversation of its own (a recommendation run, a dispatched task):
+     * nothing of it lands in the WeChat conversation.
+     */
+    async create(req, res) {
+      const body = await readJsonBody(req);
+      const pick = (key: string): Record<string, string> => {
+        const value = optionalString(body, key);
+        return value === undefined ? {} : { [key]: value };
+      };
+      // The same source as `send`: a turn the WeChat bridge leaves alone (answered in the web UI).
+      const started = await startDshSession(ctx, {
+        cwd: requireString(body, "cwd"),
+        ...pick("title"), ...pick("text"), ...pick("provider"), ...pick("model"), ...pick("reasoningEffort"),
+        kind: "plugin:clawbot-mcp",
+      });
+      if (!started.ok) {
+        send(res, started.status, { ok: false, ...(started.sessionId === undefined ? {} : { sessionId: started.sessionId }), message: started.message });
+        return;
+      }
+      send(res, 200, { ok: true, sessionId: started.sessionId, done: started.done });
+    },
+
     /** Which conversations exist, which are live, which are mid-turn. */
     async sessions(_req, res) {
       const { rows, degraded } = await listDshSessions(ctx);
@@ -359,6 +391,7 @@ export function registerMcpRoutes(ctx: Context, deps: McpRouteDeps): void {
   const token = ensureMcpToken();
   const handlers = buildHandlers(ctx, deps);
   const routes: Array<{ path: string; method: "GET" | "POST"; run: Handlers[keyof Handlers] }> = [
+    { path: "/plugins/clawbot/mcp/create", method: "POST", run: handlers.create },
     { path: "/plugins/clawbot/mcp/sessions", method: "GET", run: handlers.sessions },
     { path: "/plugins/clawbot/mcp/read", method: "POST", run: handlers.read },
     { path: "/plugins/clawbot/mcp/send", method: "POST", run: handlers.sendMessage },

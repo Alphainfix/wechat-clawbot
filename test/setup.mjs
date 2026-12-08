@@ -363,7 +363,7 @@ const neverHelper = { transcribe: async () => { throw new Error("the Mac's helpe
       tellOwner: async (text) => { if (over.sendFails?.()) throw new Error("not now"); told.push(text); },
       file,
       platform: over.platform ?? "darwin",
-      permissions: async () => ({ fullDisk: over.fullDisk ?? "denied", fullDiskHere: over.fullDiskHere, relaunch: over.relaunch, launcher: { kind: "app", name: "Terminal", localName: "终端" } }),
+      permissions: async () => ({ fullDisk: over.fullDisk ?? "denied", fullDiskHere: over.fullDiskHere, relaunch: over.relaunch, launcher: over.launcher ?? { kind: "app", name: "Terminal", localName: "终端" } }),
       usedBefore: () => over.usedBefore === true,
     });
     return { onboarding, told, file, config };
@@ -404,6 +404,9 @@ const neverHelper = { transcribe: async () => { throw new Error("the Mac's helpe
     const staleDesktop = make({ fullDisk: "granted", fullDiskHere: "denied", relaunch: { kind: "desktop" } });
     const desktopFiles = (await staleDesktop.onboarding.lines()).find((l) => l.key === "files");
     check("…under DSH Desktop: quit it and open it again", desktopFiles.state === "todo" && /退出 DSH 桌面版（⌘Q）再打开/.test(desktopFiles.detail), desktopFiles.detail);
+    const staleWhale = make({ fullDisk: "granted", fullDiskHere: "denied", relaunch: { kind: "other" }, launcher: { kind: "app", name: "DSHWhale" } });
+    const whaleFiles = (await staleWhale.onboarding.lines()).find((l) => l.key === "files");
+    check("…started by the whale: its panel's 重启服务", whaleFiles.state === "todo" && /在小鲸鱼的面板里点「重启服务」/.test(whaleFiles.detail), whaleFiles.detail);
     const viaDsh = make({ speech: fakeSpeech("ready"), platform: "win32" });
     check("voice counts as done on Windows once DSH's recognizer is ready", (await viaDsh.onboarding.lines())[0].state === "done");
   }

@@ -1,6 +1,6 @@
 {
   "name": "wechat-clawbot",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Connect DeepSeek Harness to WeChat via the official WeChat ClawBot (Tencent iLink) bridge — a DSH plugin bundle.",
   "icon": "assets/icon.svg",
   "keywords": [

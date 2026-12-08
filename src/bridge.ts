@@ -24,6 +24,7 @@ import { zonedStamp } from "./localtime.js";
 import { compressForUpload } from "./image-compress.js";
 import { claudeCodePresent, registerClaudePeerTools } from "./claude-peer.js";
 import { registerDshSessionTools } from "./dsh-sessions.js";
+import { REPORT_TOOL, registerTaskTools, taskTable } from "./tasks.js";
 import { NOTIFY_TOOL, notifyOwner } from "./owner-notify.js";
 import { Onboarding, registerSetupGuideTool } from "./onboarding.js";
 import { registerVoiceSetupTools, type VoiceSetupDeps } from "./voice-setup.js";
@@ -43,6 +44,7 @@ import { markSessionCreated, wasSessionCreated } from "./state.js";
 import { PendingRegistry, type PendingAnswer } from "./pending.js";
 import { TypingIndicator } from "./typing.js";
 import { HOLD_MESSAGE, INCOMING_WAIT_MS, MAX_HOLDS, MAX_RESTARTS, TOGETHER_HINT, mayRestartTurn, shouldHoldReply } from "./coalesce.js";
+import { sendFailure, type TextDelivery } from "./send-outcome.js";
 import { Backlog, FILE_ATTEMPTS, digestChunks, dueStamp, fileLabel, isSendWindowClosed, occurrenceAt, quietTask, reminderFallbackText, scheduledReminders, type BacklogItem, type NewBacklogItem } from "./backlog.js";
 import type { FileUploadResult } from "./tool.js";
 
@@ -357,12 +359,13 @@ export class WechatBridge {
    * Send one text message to a WeChat user, serialized behind every other
    * outbound message so delivery order is preserved.
    */
-  sendTextTo(sender: string, text: string, opts?: { uncapped?: boolean; transient?: boolean }): boolean {
+  sendTextTo(sender: string, text: string, opts?: { uncapped?: boolean; transient?: boolean }): false | Promise<TextDelivery> {
     // Per-turn message cap (mirrors RULE B's "约 10 条"): beyond 10 messages
     // in one turn, drop extras and warn. Resets when a new turn starts
     // (drainQueue for WeChat turns, the schedule branch of onSessionEvent for
     // reminder turns). Returns false when the text was dropped, so a caller
-    // never reports a message as sent that never left.
+    // never reports a message as sent that never left; otherwise how the send
+    // went, once it has (send_wechat_text waits for it, issue #10). Never rejects.
     // `uncapped` is for a question the agent then blocks on: dropping that one
     // would leave the bot waiting for an answer to something nobody saw.
     if (!opts?.uncapped && this.turnMessageCount >= WechatBridge.MAX_TURN_MESSAGES) {
@@ -373,18 +376,26 @@ export class WechatBridge {
     this.answeredThisTurn = true;
     if (sender === this.deps.getAccount()?.userId) this.unansweredReminders.clear();
     const due = this.reminderDueAt ?? new Date().toISOString();
+    let settle: (d: TextDelivery) => void = () => {};
+    const delivery = new Promise<TextDelivery>((resolve) => { settle = resolve; });
     this.sendChain = this.sendChain.then(async () => {
       try {
         await this.sendText(sender, text);
+        settle({ ok: true });
         this.typing.noteDelivered(sender);
       } catch (err) {
         // `transient` lines (a question the bot waits on, an upload notice)
         // mean nothing later; everything else waits for the user's next message.
-        if (!opts?.transient && isSendWindowClosed(err)) this.keep(sender, { kind: "text", at: due, text });
-        else logger.error(`sendTextTo: failed to ${sender}: ${String(err)}`);
+        if (!opts?.transient && isSendWindowClosed(err)) {
+          this.keep(sender, { kind: "text", at: due, text });
+          settle({ ok: false, kept: true, reason: "微信现在不让 bot 主动发消息（对方一段时间没说话）" });
+        } else {
+          logger.error(`sendTextTo: failed to ${sender}: ${String(err)}`);
+          settle({ ok: false, kept: false, ...sendFailure(err) });
+        }
       }
     });
-    return true;
+    return delivery;
   }
 
   /** send_wechat_file hit WeChat's closed window: keep the file for later. */
@@ -1942,6 +1953,19 @@ export class WechatBridge {
       } catch (err) {
         logger.warn(`ensureTools: the setup tools did not register (the rest did): ${String(err).slice(0, 200)}`);
       }
+      // 派活 (tasks.ts): give work to a new DSH conversation of its own and follow it.
+      // On its own: a failure here loses only these tools, never the ones that reach WeChat.
+      try {
+        registerTaskTools(agentCtx, {
+          ctx: this.ctx,
+          config: this.config,
+          getAccount: this.deps.getAccount,
+          activeSender: () => this.activeSender,
+          table: () => taskTable(),
+        });
+      } catch (err) {
+        logger.warn(`ensureTools: the task tools did not register (the rest did): ${String(err).slice(0, 200)}`);
+      }
       // Codex tools only when the owner switched them on: every registered tool
       // rides along on every request. codexPeer is a cold field, so a flip
       // restarts the listener and lands here again with the new value.
@@ -2016,6 +2040,8 @@ export class WechatBridge {
       // Global, for the OTHER conversations (owner-notify.ts); this one has
       // send_wechat_text, and two ways to reach the owner would double-send.
       NOTIFY_TOOL,
+      // Global too, for the conversations dispatch_task starts (tasks.ts).
+      REPORT_TOOL,
       "send_message",
       "subagent_fork",
       "list_agents",

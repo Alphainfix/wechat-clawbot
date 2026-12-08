@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -288,6 +289,57 @@ export function classifyFetchError(err: unknown): {
 }
 
 /**
+ * Whether a fetch failed before any connection was made, so the request never
+ * left this computer and sending it again cannot deliver it twice: DNS failed,
+ * the connection was refused or unreachable, or every address timed out while
+ * connecting (see raiseConnectAttemptTimeout). A request that timed out or
+ * broke after connecting may have reached WeChat, so it is not one of these.
+ */
+export function neverConnected(err: unknown): boolean {
+  const cause = (err as { cause?: unknown } | null | undefined)?.cause;
+  if (cause === undefined || cause === null || typeof cause !== "object") return false;
+  const c = cause as { code?: unknown; errors?: unknown };
+  if (c.code === "ENOTFOUND" || c.code === "EAI_AGAIN" || c.code === "UND_ERR_CONNECT_TIMEOUT") return true;
+  // One address: the error connect() gave. Several (Node tries them in turn): an AggregateError of those.
+  const attempts = (Array.isArray(c.errors) ? c.errors : [c]) as Array<{ code?: unknown; syscall?: unknown } | null>;
+  return attempts.length > 0 && attempts.every((e) => e?.syscall === "connect" && typeof e.code === "string" && CONNECT_FAILURES.has(e.code));
+}
+const CONNECT_FAILURES = new Set(["ECONNREFUSED", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH", "EADDRNOTAVAIL"]);
+
+/** The error code a failed connection came with, for logs ("ETIMEDOUT"), or "". */
+export function connectErrorCode(err: unknown): string {
+  const code = ((err as { cause?: { code?: unknown } } | null | undefined)?.cause)?.code;
+  return typeof code === "string" ? code : "";
+}
+
+/** How long Node waits on each of a host's addresses while connecting, at least. */
+export const CONNECT_ATTEMPT_MS = 2000;
+
+/**
+ * Node tries a host's addresses one after another (IPv6 and IPv4 in turn) and
+ * gives up on each after a fixed wait: 250 ms in the Node that DSH Desktop
+ * ships (24), 500 ms in Node 26. On a slow network the handshake with WeChat's
+ * server takes longer than that, every address is given up on, and the
+ * message is lost (issue #10: 9 of 12 sends failed at 250 ms, none at 2000 ms;
+ * WeChat's name also gives IPv6 addresses that many networks cannot reach).
+ * This is the whole DSH process's default, so it is only ever raised.
+ */
+export function raiseConnectAttemptTimeout(ms: number = CONNECT_ATTEMPT_MS): { before: number; after: number } | undefined {
+  const api = net as unknown as {
+    getDefaultAutoSelectFamilyAttemptTimeout?: () => number;
+    setDefaultAutoSelectFamilyAttemptTimeout?: (value: number) => void;
+  };
+  if (typeof api.getDefaultAutoSelectFamilyAttemptTimeout !== "function" || typeof api.setDefaultAutoSelectFamilyAttemptTimeout !== "function") return undefined;
+  const before = api.getDefaultAutoSelectFamilyAttemptTimeout();
+  if (!(before < ms)) return { before, after: before };
+  api.setDefaultAutoSelectFamilyAttemptTimeout(ms);
+  return { before, after: api.getDefaultAutoSelectFamilyAttemptTimeout() };
+}
+
+/** Waits before each new try after a connection could not be made (connectRetries). */
+const CONNECT_RETRY_DELAYS_MS = [500, 1500];
+
+/**
  * GET fetch wrapper: send a GET request to a Weixin API endpoint.
  * When `timeoutMs` is set, the request is aborted after that many milliseconds.
  * Query parameters should already be encoded in `endpoint`.
@@ -371,7 +423,21 @@ function combineAbortSignals(params: {
  * When `abortSignal` is provided, an external abort (e.g. gateway channel stop)
  * cancels the in-flight request immediately instead of waiting for `timeoutMs`.
  */
-export async function apiPostFetch(params: {
+export async function apiPostFetch(params: ApiPostParams): Promise<string> {
+  const retries = Math.max(0, Math.floor(params.connectRetries ?? 0));
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await apiPostOnce(params);
+    } catch (err) {
+      if (attempt >= retries || !neverConnected(err) || params.abortSignal?.aborted) throw err;
+      const wait = CONNECT_RETRY_DELAYS_MS[Math.min(attempt, CONNECT_RETRY_DELAYS_MS.length - 1)];
+      logger.warn(`${params.label}: no connection to WeChat (${connectErrorCode(err) || "?"}); nothing was sent, trying again in ${wait} ms (${attempt + 1}/${retries})`);
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+}
+
+type ApiPostParams = {
   baseUrl: string;
   endpoint: string;
   body: string;
@@ -379,7 +445,16 @@ export async function apiPostFetch(params: {
   timeoutMs?: number;
   label: string;
   abortSignal?: AbortSignal;
-}): Promise<string> {
+  /**
+   * Tries again, this many times, only when no connection was made at all
+   * (neverConnected): the request never left, so it cannot arrive twice.
+   * Anything that may have reached WeChat is never sent again.
+   */
+  connectRetries?: number;
+};
+
+/** One POST: apiPostFetch without the retries. */
+async function apiPostOnce(params: ApiPostParams): Promise<string> {
   const base = ensureTrailingSlash(params.baseUrl);
   const url = new URL(params.endpoint, base);
   const hdrs = buildHeaders({ token: params.token });
@@ -536,6 +611,7 @@ export async function sendMessage(
     token: params.token,
     timeoutMs: params.timeoutMs ?? DEFAULT_API_TIMEOUT_MS,
     label: "sendMessage",
+    connectRetries: 2,
   });
   const resp: SendMessageResp = JSON.parse(rawText);
   if (resp.ret && resp.ret !== 0) {

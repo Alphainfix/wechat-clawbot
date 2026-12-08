@@ -124,7 +124,9 @@ function check(name, ok, detail) {
   // absence, which is the check working: a field can only be called hot if some
   // file here reads it live.
   const sources = ["src/index.ts", "src/bridge.ts", "src/inbound.ts", "src/tool.ts", "src/approvals.ts",
-    "src/prompt.ts", "src/mcp-route.ts", "src/claude-peer.ts", "src/codex-peer.ts", "src/mac-calendar.ts"]
+    "src/prompt.ts", "src/mcp-route.ts", "src/claude-peer.ts", "src/codex-peer.ts", "src/mac-calendar.ts",
+    // tasks.ts (11-21): dispatch_task reads taskProvider / taskModel / taskEffort at each dispatch.
+    "src/tasks.ts"]
     .filter((f) => existsSync(join(ROOT, f)))
     .map((f) => readFileSync(join(ROOT, f), "utf-8")).join("\n");
   for (const field of HOT_FIELDS) {
@@ -1275,11 +1277,130 @@ function check(name, ok, detail) {
     await fake.sendChain;
     check("past the per-turn cap a message is dropped and the caller is told so", dropped === false);
     check("a question the bot then waits on is never dropped by the cap",
-      asked === true && out.join() === "要继续吗?", out.join());
+      asked !== false && typeof asked.then === "function" && out.join() === "要继续吗?", out.join());
   }
   const toolSrc = readFileSync(join(ROOT, "src/tool.ts"), "utf-8");
-  check("send_wechat_text reports a capped message as not sent",
-    /if \(!bridge\.sendTextTo\(sender, finalText\)\)\s*\{\s*return \{ ok: false/.test(toolSrc));
+  check("send_wechat_text reports a capped message as not sent, and waits for the rest to go out",
+    /const delivery = bridge\.sendTextTo\(sender, finalText\);\s*if \(!delivery\) \{\s*return \{ ok: false/.test(toolSrc)
+      && /await settleDelivery\(delivery, exec\?\.signal\)/.test(toolSrc));
+
+  // issue #10: send_wechat_text said 「已发送」 as soon as the text was queued, and a failed send reached
+  // the log alone; Node gave up on each address after 250 ms while connecting, so on a slow network
+  // every reply was lost and nobody knew.
+  {
+    const api = await import(join(ROOT, "lib/ilink/api/api.js"));
+    const failed = (cause) => Object.assign(new TypeError("fetch failed"), { cause });
+    const connect = (code, address = "1.2.3.4") => Object.assign(new Error(`connect ${code} ${address}:443`), { code, syscall: "connect", address });
+    const several = (...errors) => Object.assign(new AggregateError(errors), { code: errors[0].code });
+    check("issue #10: a fetch that never connected (refused, every address timed out, DNS, undici's connect timeout) is told apart",
+      api.neverConnected(failed(connect("ECONNREFUSED")))
+        && api.neverConnected(failed(several(connect("ETIMEDOUT", "240e::7"), connect("ETIMEDOUT"))))
+        && api.neverConnected(failed(Object.assign(new Error("getaddrinfo ENOTFOUND x"), { code: "ENOTFOUND", syscall: "getaddrinfo" })))
+        && api.neverConnected(failed(Object.assign(new Error("Connect Timeout Error"), { code: "UND_ERR_CONNECT_TIMEOUT" }))));
+    const abort = Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+    check("…from one that may have reached WeChat (timed out or broke after connecting, or WeChat said no)",
+      !api.neverConnected(abort) && !api.neverConnected(failed(Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" })))
+        && !api.neverConnected(failed(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", syscall: "read" })))
+        && !api.neverConnected(failed(several(connect("ETIMEDOUT"), Object.assign(new Error("x"), { code: "ECONNRESET", syscall: "read" }))))
+        && !api.neverConnected(new Error("sendMessage ret=-2 errmsg=prepare failed")));
+    // The real thing: a port just let go of, through Node's own fetch; "localhost" has two addresses
+    // here (::1 and 127.0.0.1), so this is the several-addresses error as Node makes it.
+    const { createServer } = await import("node:net");
+    const freed = await new Promise((resolve) => { const srv = createServer().listen(0, "127.0.0.1", () => { const { port } = srv.address(); srv.close(() => resolve(port)); }); });
+    let real;
+    try { await fetch(`http://localhost:${freed}/`); } catch (err) { real = err; }
+    check("…and Node's own fetch to a port nobody listens on reads as never connected", real !== undefined && api.neverConnected(real),
+      `${String(real?.cause ?? real)} ${JSON.stringify((real?.cause?.errors ?? [real?.cause]).map((e) => [e?.code, e?.syscall]))}`);
+
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    const body = { msg: {} };
+    try {
+      globalThis.fetch = async () => {
+        calls += 1;
+        if (calls < 3) throw failed(connect("ECONNREFUSED"));
+        return new Response(JSON.stringify({ ret: 0, message_id: 7 }), { status: 200 });
+      };
+      const sent = await api.sendMessage({ baseUrl: "http://wechat.invalid/", token: "t", body });
+      check("issue #10: sendMessage tries again when it could not connect at all, and gets through", calls === 3 && sent.messageId === 7, `calls=${calls}`);
+      calls = 0;
+      globalThis.fetch = async () => { calls += 1; throw failed(Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" })); };
+      let err;
+      try { await api.sendMessage({ baseUrl: "http://wechat.invalid/", token: "t", body }); } catch (e) { err = e; }
+      check("…but never once a connection was made (it may have arrived)", calls === 1 && err !== undefined, `calls=${calls}`);
+      calls = 0;
+      globalThis.fetch = async () => { calls += 1; throw failed(connect("ECONNREFUSED")); };
+      err = undefined;
+      try { await api.getConfig({ baseUrl: "http://wechat.invalid/", token: "t", ilinkUserId: "u" }); } catch (e) { err = e; }
+      check("…and only sendMessage does: the other calls keep their own pace", calls === 1 && err !== undefined, `calls=${calls}`);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+
+    const net = await import("node:net");
+    const was = net.getDefaultAutoSelectFamilyAttemptTimeout();
+    try {
+      net.setDefaultAutoSelectFamilyAttemptTimeout(250);
+      const up = api.raiseConnectAttemptTimeout();
+      net.setDefaultAutoSelectFamilyAttemptTimeout(5000);
+      const kept = api.raiseConnectAttemptTimeout();
+      check("issue #10: the wait per address while connecting goes up to 2 s, and is never lowered (it is the whole DSH's)",
+        up.before === 250 && up.after === 2000 && kept.before === 5000 && kept.after === 5000 && net.getDefaultAutoSelectFamilyAttemptTimeout() === 5000,
+        JSON.stringify({ up, kept }));
+    } finally {
+      net.setDefaultAutoSelectFamilyAttemptTimeout(was);
+    }
+
+    const run = async (err, opts) => {
+      const kept = [];
+      const fake = {
+        turnMessageCount: 0, sendChain: Promise.resolve(), unansweredReminders: new Map(),
+        deps: { getAccount: () => ({ userId: "owner" }) },
+        sendText: async () => { if (err) throw err; },
+        typing: { noteDelivered() {} },
+        keep: (_s, item) => kept.push(item),
+      };
+      return { d: await WechatBridge.prototype.sendTextTo.call(fake, "u1", "在吗", opts), kept };
+    };
+    const windowShut = new Error("sendMessage ret=-2 errmsg=prepare failed");
+    const fine = await run(undefined);
+    const closed = await run(windowShut);
+    const closedQuestion = await run(windowShut, { transient: true });
+    const down = await run(failed(connect("ECONNREFUSED")));
+    const timedOut = await run(abort);
+    const noToken = await run(new Error("sendMessageWeixin: contextToken missing — refusing to send to avoid silent-drop"));
+    check("issue #10: sendTextTo answers how the send went: delivered; kept for after their next message; not sent, and why; maybe sent",
+      fine.d.ok === true
+        && closed.d.ok === false && closed.d.kept === true && closed.kept.length === 1
+        && closedQuestion.d.kept === false && closedQuestion.kept.length === 0 && /ret=-2/.test(closedQuestion.d.reason)
+        && down.d.kept === false && down.d.unsure === false && /连不上微信的服务器（ECONNREFUSED）/.test(down.d.reason)
+        && timedOut.d.unsure === true && noToken.d.unsure === false && /还没收到过对方的消息/.test(noToken.d.reason),
+      JSON.stringify([fine.d, closed.d, closedQuestion.d, down.d, timedOut.d, noToken.d]));
+
+    const tool = await import(join(ROOT, "lib/tool.js"));
+    const tools = new Map();
+    let next;
+    const fakeBridge = { activeSender: "u1", holdReply: async () => false, holdMessage: "", sendTextTo: () => next };
+    tool.registerSendFileTool({ tools: { register: (t) => tools.set(t.name, t) } }, {
+      getBridge: () => fakeBridge, getAccount: () => ({ configured: true, userId: "u1" }), config: { stripEmoji: false },
+    });
+    const send = tools.get("send_wechat_text");
+    const say = async (outcome, exec = {}) => { next = outcome; return send.execute({ text: "好的" }, exec); };
+    const r1 = await say(Promise.resolve({ ok: true }));
+    const r2 = await say(Promise.resolve({ ok: false, kept: false, unsure: false, reason: "连不上微信的服务器（ETIMEDOUT）" }));
+    const r3 = await say(Promise.resolve({ ok: false, kept: false, unsure: true, reason: "微信的服务器一直没有回应" }));
+    const r4 = await say(Promise.resolve({ ok: false, kept: true, reason: "微信现在不让 bot 主动发消息（对方一段时间没说话）" }));
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(), 30);
+    const r5 = await say(new Promise(() => {}), { signal: stop.signal });
+    const r6 = await say(false);
+    check("issue #10: send_wechat_text says 「已发送」 only once WeChat has it; otherwise why, and whether to send it again",
+      r1.ok === true && r2.ok === false && /没有发出去，对方收不到这一条：连不上微信的服务器/.test(r2.message)
+        && r3.ok === false && /不确定发出去没有/.test(r3.message) && /不要再发这一条/.test(r3.message)
+        && r4.ok === false && r4.kept === true && /对方下次发消息后会自动补发/.test(r4.message)
+        && r5.ok === false && /可能已经发出/.test(r5.message) && r6.ok === false && /发满 10 条/.test(r6.message),
+      JSON.stringify([r1, r2, r3, r4, r5, r6]));
+  }
   check("the WeChat ask_user_question forwards the turn's abort signal",
     /askWechat\(q, undefined, exec\.signal\)/.test(toolSrc));
 
@@ -2175,7 +2296,7 @@ function check(name, ok, detail) {
   rmSync(dir, { recursive: true, force: true });
   const bridgeSrc = readFileSync(join(ROOT, "src/bridge.ts"), "utf-8");
   check("a reply WeChat refused is kept; a question or upload notice is not",
-    /if \(!opts\?\.transient && isSendWindowClosed\(err\)\) this\.keep\(sender, \{ kind: "text", at: due, text \}\)/.test(bridgeSrc)
+    /if \(!opts\?\.transient && isSendWindowClosed\(err\)\) \{\s*this\.keep\(sender, \{ kind: "text", at: due, text \}\)/.test(bridgeSrc)
       && /this\.sendTextTo\(sender, question, \{ uncapped: true, transient: true \}\)/.test(bridgeSrc)
       && /bridge\.sendTextTo\(sender, label, \{ transient: true \}\)/.test(readFileSync(join(ROOT, "src/tool.ts"), "utf-8")));
   check("the digest goes out only after they wrote again, and after the reply",
@@ -4274,9 +4395,33 @@ function check(name, ok, detail) {
       const notJob = rr.status === 409 && /手动重启/.test(rr.body.message);
       check("重启 DSH: only the card's own JSON POST, and only for a DSH launchd runs", foreign && notPost && notJob && asked.length === 0, JSON.stringify(asked));
       rr = fakeRes();
-      await perm.handleRelaunch({ ...post({}), body: { label: "com.apple.Finder" } }, rr, "darwin", job, detached);
+      const ours = async () => true;
+      await perm.handleRelaunch({ ...post({}), body: { label: "com.apple.Finder" } }, rr, "darwin", job, detached, ours);
       check("重启 DSH: asks launchd to restart this process's own job, never one from the request",
         rr.status === 200 && asked.length === 1 && asked[0] === `/bin/launchctl kickstart -k gui/${process.getuid()}/local.wechat-clawbot.web`, JSON.stringify(asked));
+      // A label is inherited: the whale is a LaunchAgent, and the DSH it starts carries the whale's label in a
+      // process group of its own, so restarting that job would restart the whale and leave DSH as it was.
+      const whaleJob = { XPC_SERVICE_NAME: "com.example.dsh-whale" };
+      const whaleApp = { kind: "app", path: "/Applications/DSHWhale.app", name: "DSHWhale", file: "DSHWhale.app", signing: "developer", dsh: false, via: "system" };
+      const r5 = perm.howToRelaunch(whaleApp, whaleJob, 501, false);
+      const r6 = perm.howToRelaunch(dshApp, job, 501, false);
+      asked.length = 0;
+      rr = fakeRes();
+      await perm.handleRelaunch(post({}), rr, "darwin", whaleJob, detached, async () => false);
+      check("重启 DSH: a label inherited from a job that does not run this process is no launchd job (the whale's DSH), and the card restarts nothing",
+        r5.kind === "other" && r6.kind === "desktop" && rr.status === 409 && asked.length === 0, JSON.stringify([r5, r6, rr.status, asked]));
+      const runner = (print, group) => async (cmd) => (cmd === "/bin/launchctl" ? print : group);
+      const ok = (stdout) => ({ code: 0, stdout, stderr: "" });
+      const printed = (pid) => ok(`gui/501/com.example.job = {\n\tactive count = 1\n\tstate = running\n\tpid = ${pid}\n\tendpoints = {\n\t}\n}\n`);
+      const own = await perm.jobRunsThisProcess("com.example.job", runner(printed(5000), ok(" 5000\n")), 501, 5000);
+      const leader = await perm.jobRunsThisProcess("com.example.job", runner(printed(4242), ok(" 4242\n")), 501, 5000);
+      const whale = await perm.jobRunsThisProcess("com.example.job", runner(printed(6038), ok(" 48379\n")), 501, 48379);
+      const unknownJob = await perm.jobRunsThisProcess("com.example.job", runner({ code: 113, stdout: "", stderr: "Could not find service" }, ok(" 5000\n")), 501, 5000);
+      const notRunning = await perm.jobRunsThisProcess("com.example.job", runner(ok("gui/501/com.example.job = {\n\tstate = not running\n}\n"), ok(" 5000\n")), 501, 5000);
+      const noGroup = await perm.jobRunsThisProcess("com.example.job", runner(printed(5000), { code: 1, stdout: "", stderr: "" }), 501, 5000);
+      check("重启 DSH: a job runs this process when it is the job's own or in the job's process group; a job elsewhere, an unknown job, one not running, or no answer: no",
+        own === true && leader === true && whale === false && unknownJob === false && notRunning === false && noGroup === false,
+        JSON.stringify({ own, leader, whale, unknownJob, notRunning, noGroup }));
     }
     perm.resetPermissionCaches();
   }
@@ -4339,7 +4484,7 @@ function check(name, ok, detail) {
       + "DSH Desktop: ⌘Q and reopen; the whale: its own restart; Terminal: Ctrl+C there",
       /后台服务（launchd 的 local\.wechat-clawbot\.web）/.test(t5a) && /退出再打开 DSH 桌面版不会重启它/.test(t5a) && /点下面「重启 DSH」/.test(t5a)
         && /launchctl kickstart -k gui\/501\/local\.wechat-clawbot\.web/.test(t5a)
-        && /退出 DSH 桌面版（⌘Q）再打开/.test(t5b) && /用小鲸鱼重启一次 DSH/.test(t5c) && /在「终端」（Terminal）里停掉 DSH（Ctrl\+C）再运行一次/.test(t5),
+        && /退出 DSH 桌面版（⌘Q）再打开/.test(t5b) && /在小鲸鱼的面板里点「重启服务」/.test(t5c) && /在「终端」（Terminal）里停掉 DSH（Ctrl\+C）再运行一次/.test(t5),
       `${t5a} | ${t5b} | ${t5c} | ${t5}`);
     const t7 = permissionHint({ platform: "darwin", launcher: terminal, fullDisk: "unknown" }, true);
     check("card words: when the probe has no answer, it still names the program to open it for",
@@ -4631,6 +4776,25 @@ function check(name, ok, detail) {
     /this\.recordSelection\("建好或恢复了微信会话", this\.handle\.agent\);/.test(src));
   check("0.2.2:新的 plugin_manager(能装、停、删插件)不给微信会话用",
     /const deny = \[[\s\S]*?"plugin_manager",[\s\S]*?\];/.test(src));
+}
+
+// ------------------------- 派活默认模型:设置卡片上能选
+// 以前只能手改 cordis.patch.yml 的 taskProvider / taskModel / taskEffort。三个都是热字段(上面「卡片写的字段必须全是热字段」那项管着),
+// 这里查卡片:模型和 provider 一起写(只写一个,派活会拿半个路由去找模型);换模型时思考等级清掉(档位跟着模型走);恢复默认三个一起清。
+{
+  const clientSrc = readFileSync(join(ROOT, "src/client.js"), "utf-8");
+  const cfgMod = await import(join(ROOT, "lib/config.js"));
+  const block = clientSrc.slice(clientSrc.indexOf('label: "派活默认模型"'), clientSrc.indexOf('label: "把图片直接给模型看"'));
+  check("dispatch model: the card has 派活默认模型 and 派活思考等级, and the three fields are hot",
+    block.includes('label: "派活思考等级"') && ["taskProvider", "taskModel", "taskEffort"].every((k) => cfgMod.HOT_FIELDS.has(k)));
+  check("dispatch model: picking a model writes provider and model together and clears the depth; 网页的默认模型 clears both",
+    /clear\("taskEffort"\);\s*if \(e\.target\.value === ""\) \{ clear\("taskProvider"\); clear\("taskModel"\); return; \}\s*const pair = JSON\.parse\(e\.target\.value\);\s*set\("taskProvider", pair\[0\]\);\s*set\("taskModel", pair\[1\]\);/.test(block));
+  check("dispatch model: 恢复默认 clears all three; a value not in the model list is still shown, not silently replaced",
+    /onReset: \(\) => \{ clear\("taskProvider"\); clear\("taskModel"\); clear\("taskEffort"\); \}/.test(block)
+      && /（不在模型清单里）/.test(block) && /（不在这个模型的档位里）/.test(block));
+  check("dispatch model: the depth list is the chosen model's (from the same catalogue as the bot's own)",
+    /const taskEfforts = \(taskModelRow && taskModelRow\.efforts\) \|\| \[\];/.test(clientSrc)
+      && /if \(next === ""\) clear\("taskEffort"\); else set\("taskEffort", next\);/.test(block));
 }
 
 rmSync(STATE, { recursive: true, force: true });

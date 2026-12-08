@@ -454,15 +454,27 @@ test("MCP stdio exposes WeChat session, owner-only notification and authenticate
     },
     followup: (message) => driven.push(message), steer: (message) => driven.push(message), whenIdle: async () => {},
   };
+  // One object stands in for every host service (sessionQuery, sessionController).
+  const made = [];
+  const hostService = {
+    listSessions: async () => [{ header: { id: "wechat-test", cwd: "/workspace/chat", createdAt: 1 }, live: true, persisted: true }],
+    readTitleSnapshots: async () => [{ status: "fulfilled", value: { title: { title: "WeChat" } } }],
+    readSurface: async () => ({ capturedThroughSeq: 1, events: [
+      { type: "user/message", time: 1, seq: 1, data: { content: [{ type: "text", text: "Please check the task" }] } },
+    ] }),
+    create: async (r) => { made.push(["create", r]); return { sessionId: "new-1" }; },
+    // Must never be called: the host's selectModel also saves the web UI's default model.
+    selectModel: async (r) => { made.push(["host-selectModel", r]); return {}; },
+    rename: async (r) => { made.push(["rename", r]); return {}; },
+  };
+  const fresh = {
+    status: "idle", session: { seq: 0 },
+    model: { select: (sel) => made.push(["model", sel]) },
+    followup: (message) => made.push(["message", message]), steer: (message) => made.push(["steer", message]), whenIdle: async () => {},
+  };
   const ctx = {
-    agents: { list: () => [agent], get: (id) => id === "wechat-test" ? agent : undefined },
-    get: () => ({
-      listSessions: async () => [{ header: { id: "wechat-test", cwd: "/workspace/chat", createdAt: 1 }, live: true, persisted: true }],
-      readTitleSnapshots: async () => [{ status: "fulfilled", value: { title: { title: "WeChat" } } }],
-      readSurface: async () => ({ capturedThroughSeq: 1, events: [
-        { type: "user/message", time: 1, seq: 1, data: { content: [{ type: "text", text: "Please check the task" }] } },
-      ] }),
-    }),
+    agents: { list: () => [agent], get: (id) => id === "wechat-test" ? agent : id === "new-1" ? fresh : undefined },
+    get: () => hostService,
     webServer: { register: (route) => { routes.set(route.path, route.handler); return () => routes.delete(route.path); } },
     inject: (_services, callback) => callback(ctx), effect: (callback) => callback(),
   };
@@ -531,6 +543,31 @@ test("MCP stdio exposes WeChat session, owner-only notification and authenticate
     });
     assert.equal(wrongState.status, 400);
     assert.equal(progress.list(ID_A)[0].state, "completed");
+
+    // POST create: a new session in a folder with its model, a title and a first message, as the web UI does it.
+    const create = (body) => fetch(`${url}/plugins/clawbot/mcp/create`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    const created = await create({ cwd: dir, provider: "opencode-go", model: "deepseek-v4.1-flash", reasoningEffort: "high", title: "每周推荐", text: "开始吧" });
+    assert.equal(created.status, 200);
+    const createdBody = await created.json();
+    assert.equal(createdBody.sessionId, "new-1");
+    assert.deepEqual(made.map(([step]) => step), ["create", "model", "rename", "message"],
+      "the model is set on the new conversation's agent, never through the host's selectModel (it saves the web UI's default)");
+    assert.deepEqual(made[0][1], { cwd: dir });
+    assert.deepEqual(made[1][1], { provider: "opencode-go", model: "deepseek-v4.1-flash", reasoningEffort: "high" });
+    assert.equal(made[2][1].title, "每周推荐");
+    assert.equal(made[3][1].content[0].text, "开始吧");
+    assert.equal(made[3][1].source.kind, "plugin:clawbot-mcp", "the first message is a turn the WeChat bridge leaves alone");
+    assert.equal(sent.length, 1, "a new session never messages the owner by itself");
+    made.length = 0;
+    assert.equal((await create({ cwd: "relative/folder" })).status, 400);
+    assert.equal((await create({ cwd: join(dir, "no-such-folder") })).status, 400);
+    assert.equal((await create({ cwd: dir, provider: "opencode-go" })).status, 400, "a provider without a model is refused");
+    assert.equal(made.length, 0, "nothing is created for a refused request");
+    const blank = await create({ cwd: dir });
+    assert.equal(blank.status, 200);
+    assert.deepEqual(made.map(([step]) => step), ["create"], "just a folder: a blank session, no model, title or message");
     const check = await promisify(execFile)(process.execPath, ["lib/mcp-cli.js", "--check"], { env });
     assert.deepEqual(JSON.parse(check.stdout), { ok: true, wechatSessionConfigured: true });
     assert.equal(check.stdout.includes(token), false);

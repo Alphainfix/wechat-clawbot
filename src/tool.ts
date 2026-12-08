@@ -24,6 +24,7 @@ import { stripEmoji, stripWechatCodes } from "./emoji.js";
 
 import { appendMemoryEntry, oneOffReminderReason } from "./memory.js";
 import { isSendWindowClosed } from "./backlog.js";
+import { settleDelivery } from "./send-outcome.js";
 import { logger } from "./ilink/util/logger.js";
 
 export type SendFileToolDeps = {
@@ -564,6 +565,7 @@ function registerSendTextTool(agentCtx: Context, deps: SendFileToolDeps): void {
         "Send ONE text message to the user's WeChat conversation. This is the ONLY way to deliver text over WeChat: assistant replies are NOT forwarded automatically, so if you do not call this tool the user never sees your message. " +
         "Use it for acknowledgments, short progress notes, final summaries, and timed-reminder deliveries. " +
         "Send ONE message per call; keep each message as short as possible. " +
+        "It answers once WeChat has the message, or says why it did not go out. " +
         "Never write your own scripts or call the WeChat/iLink API directly.",
       parameters: {
         text: {
@@ -581,6 +583,7 @@ function registerSendTextTool(agentCtx: Context, deps: SendFileToolDeps): void {
             ok: { type: "boolean", required: true },
             message: { type: "string", required: true },
             held: { type: "boolean" },
+            kept: { type: "boolean" },
           },
         },
         render: (_args, value) => [
@@ -588,7 +591,8 @@ function registerSendTextTool(agentCtx: Context, deps: SendFileToolDeps): void {
             type: "text",
             text: value.held
               ? `先没发，对方又发来了新消息: ${value.message}`
-              : value.ok ? `微信消息已发送: ${value.message}` : `微信消息发送失败: ${value.message}`,
+              : value.ok ? `微信消息已发送: ${value.message}`
+                : value.kept ? `微信消息还没发出，已存起来: ${value.message}` : `微信消息发送失败: ${value.message}`,
           },
         ],
       },
@@ -614,11 +618,25 @@ function registerSendTextTool(agentCtx: Context, deps: SendFileToolDeps): void {
         if (await bridge.holdReply(sender, exec?.signal)) return { ok: false, held: true, message: bridge.holdMessage };
         if (exec?.signal?.aborted) return { ok: false, message: "这一轮已经停止，这条没有发出。" };
         const finalText = deps.config.stripEmoji ? stripEmoji(content) : stripWechatCodes(content);
-        if (!bridge.sendTextTo(sender, finalText)) {
+        const delivery = bridge.sendTextTo(sender, finalText);
+        if (!delivery) {
           return { ok: false, message: "这一轮已经发满 10 条，这条没有发出，本轮也不能再发了。" };
         }
-        logger.info(`send_wechat_text: to=${sender} chars=${finalText.length}`);
-        return { ok: true, message: content };
+        // Answer only once WeChat has it (issue #10): a failure used to reach the log alone.
+        const outcome = await settleDelivery(delivery, exec?.signal);
+        if (outcome === "stopped") return { ok: false, message: "这一轮已经停止；这条已经交给微信，可能已经发出，不要再发。" };
+        if (outcome.ok) {
+          logger.info(`send_wechat_text: to=${sender} chars=${finalText.length}`);
+          return { ok: true, message: content };
+        }
+        logger.warn(`send_wechat_text: to=${sender} chars=${finalText.length} not delivered: ${outcome.reason}`);
+        if (outcome.kept) return { ok: false, kept: true, message: `${outcome.reason}。这条已经存起来，对方下次发消息后会自动补发，不要再发。` };
+        return {
+          ok: false,
+          message: outcome.unsure
+            ? `不确定发出去没有：${outcome.reason}。为免对方收到两遍，不要再发这一条。`
+            : `没有发出去，对方收不到这一条：${outcome.reason}。`,
+        };
       },
     }),
   );

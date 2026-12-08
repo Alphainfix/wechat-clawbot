@@ -1,6 +1,6 @@
 # wechat-clawbot 安装与排错手册
 
-> **适用版本**：wechat-clawbot **1.4.1**；DeepSeek Harness（DSH）**0.1.7 到 0.2.2**（在 0.1.7-rc.2、0.2.0-rc.2、0.2.1-rc.2、0.2.1-rc.3 和 0.2.2-rc.1 上测过）。
+> **适用版本**：wechat-clawbot **1.5.0**；DeepSeek Harness（DSH）**0.1.7 到 0.2.2**（在 0.1.7-rc.2、0.2.0-rc.2、0.2.1-rc.2、0.2.1-rc.3 和 0.2.2-rc.1 上测过）。
 >
 > **写给谁**：一个能执行命令、正在替别人安装 wechat-clawbot 的 AI agent。人看也一样适用。
 > README 讲「它是什么、怎么用」，这份讲「怎么装好、怎么验收、出了问题怎么查」。
@@ -43,7 +43,7 @@
 dsh plugin --profile web add wechat-clawbot
 ```
 
-也可以在 DSH 网页侧边栏的「插件」→「添加插件」里搜 `wechat-clawbot`（插件页会自动测速，选择更快的 npm 镜像）。要固定版本就写 `wechat-clawbot@1.4.1`。
+也可以在 DSH 网页侧边栏的「插件」→「添加插件」里搜 `wechat-clawbot`（插件页会自动测速，选择更快的 npm 镜像）。要固定版本就写 `wechat-clawbot@1.5.0`。
 
 装完**重启一次 DSH**：插件的服务端代码只在启动时加载。
 
@@ -89,11 +89,13 @@ startMonitor: no bound account; waiting for `clawbot login`
 | 微信通道已连接 | 日志里的 `monitor started baseUrl=https://ilinkai.weixin.qq.com` | 有这一行 |
 | 网页能加载 | 用带 token 的地址打开（见下） | 不是「Failed to load plugins」 |
 | 设置卡片可用 | 「插件」→ wechat-clawbot → 微信 Bot | 卡片能展开，字段能修改 |
-| 电脑权限（macOS） | 卡片第一行「电脑权限」 | 写着「完全磁盘访问权限已开」。没开时卡片标题下有一行橙色提示，照那一行做：macOS 把 bot 读文件的授权算在**启动 DSH 的程序**头上（终端、DSH 桌面版、小鲸鱼……；由 launchd 直接运行时是 DSH 自己的 node），卡片直接问系统认出是哪个，点「打开设置」，在「完全磁盘访问权限」列表里把它打开（要管理员确认一次：触控 ID 或登录密码）；提示要退出时点「以后」，别点「退出并重新打开」。开好后如果这一行接着说「DSH 是在开之前启动的」，就照它说的重启一次 DSH：macOS 只在进程重新启动后才把权限给它，bot 跑的命令马上能用，DSH 自己的读文件工具要等重启。**DSH 由 launchd 在后台运行时（`launchctl submit`、LaunchAgent），它的权限同样算在「DeepSeek Harness」头上，但退出再打开桌面版不会重启它**；卡片这时有「重启 DSH」按钮（等于 `launchctl kickstart -k gui/$(id -u)/<它的 label>`），网页断开几秒后刷新即可。Windows 一般不用这一步，开着「文件夹限制访问」（勒索软件防护）时这一行会说怎么放行 |
+| 电脑权限（macOS） | 卡片第一行「电脑权限」 | 写着「完全磁盘访问权限已开」。没开时卡片标题下有一行橙色提示，照那一行做：macOS 把 bot 读文件的授权算在**启动 DSH 的程序**头上（终端、DSH 桌面版、小鲸鱼……；由 launchd 直接运行时是 DSH 自己的 node），卡片直接问系统认出是哪个，点「打开设置」，在「完全磁盘访问权限」列表里把它打开（要管理员确认一次：触控 ID 或登录密码）；提示要退出时点「以后」，别点「退出并重新打开」。开好后如果这一行接着说「DSH 是在开之前启动的」，就照它说的重启一次 DSH：macOS 只在进程重新启动后才把权限给它，bot 跑的命令马上能用，DSH 自己的读文件工具要等重启。**DSH 由 launchd 在后台运行时（`launchctl submit`、LaunchAgent），它的权限同样算在「DeepSeek Harness」头上，但退出再打开桌面版不会重启它**；卡片这时有「重启 DSH」按钮（等于 `launchctl kickstart -k gui/$(id -u)/<它的 label>`），网页断开几秒后刷新即可。这个按钮只在 DSH 自己就是那个 launchd 任务时出现：由小鲸鱼这类守护程序拉起的 DSH 在自己的进程组里，重启守护程序的任务不会重启它，卡片会说在哪里重启（小鲸鱼：面板里的「重启服务」）。Windows 一般不用这一步，开着「文件夹限制访问」（勒索软件防护）时这一行会说怎么放行 |
 | **真实发一条消息** | 让用户在微信里发「在吗」 | **几秒内收到回复** |
 | **真实设一个提醒** | 让用户设一个两分钟后的提醒 | **提醒出现在微信里**，而不只是出现在网页里 |
 | 能听没带文字的语音（可选，1.4.0 起） | 启动约 8 秒后日志里的 `voice: without WeChat's transcript -> …` | 箭头后面是 `DSH's speech recognition` 或 `this Mac's own models`。写着 `nothing can transcribe` 时，照第 6 节「语音没带文字时在本机转写」打开 DSH 的「语音输入」 |
 | DSH 会话能发微信（可选） | 在任意一个网页会话里说「用 notify_wechat 给我发条微信：测试」 | 微信里收到这条消息。这一步会用一次模型 |
+| 发送等得到结果（1.5.0 起） | 启动日志 | 有 `network: connecting now waits up to 2000 ms per address`（Node 本来就等这么久时没有这一行） |
+| 派活（可选，1.5.0 起） | 让用户在微信里说「派个活：看看 ~/.dsh/clawbot 文件夹里有几个文件，做完告诉我」 | 网页里多一个「任务 #1：…」会话，做完后微信里收到「〔任务 #1 做完了〕…」。这一步会用几次模型 |
 
 **网页地址**：固定是 `http://127.0.0.1:3080`，但每次启动 DSH 都会生成新的 token，启动输出里有一行完整地址：
 
@@ -117,6 +119,8 @@ grep -o 'http://127.0.0.1:3080/?token=[A-Za-z0-9_-]*' ~/.dsh/logs/dsh-web.out.lo
 | `autoMemory`（自动记忆，默认开）、`voiceLanguage`（Mac 自带转写用的语言，默认 `zh-CN`） | 只能手改配置文件 | 立即生效（下一条消息） |
 | `macCalendar`（全天候秘书）、`codexPeer`（Codex 会话联动），都默认关；`claudePeer`（Claude Code 会话联动，默认开，这台电脑上有 Claude Code 才真的带上那三个工具，1.4.1 起） | 设置卡片或配置文件 | **会重启微信监听**（几秒），因为 bot 的工具变了 |
 | `macCalendarName`、`macCalendarAlert`、`macCalendarAlertMinutes`、`macCalendarAsk`、`secretary`（全天候秘书的规则；卡片上和 `macCalendar` 是同一个开关） | 设置卡片或配置文件 | 立即生效；`secretary` 一翻当场改写 `memory.md`（只在 macOS 上、`macCalendar` 开着时） |
+| `taskProvider` + `taskModel`、`taskEffort`（派活开新会话时用的模型和思考等级，1.5.0 起；空着用网页的默认模型。派活时用户点名了别的模型，就用点名的那个） | 设置卡片（「派活默认模型」「派活思考等级」）或配置文件 | 立即生效（下一次派活） |
+| `taskCodexModel`、`taskCodexEffort`（派给 Codex 的活用的模型和思考等级，1.5.0 起；空着用 Codex 自己的设置 `~/.codex/config.toml`） | 只能手改配置文件 | 立即生效（下一次派活） |
 | `sessionId`、`cwd`、`autoStart`、`forwardQuestions`、`apiBaseUrl`、`botAgent`、`codexTransport`、`codexSocket`、`codexBinary` | 只能手改配置文件 | **会重启微信监听**（几秒） |
 
 改过的字段在卡片上会标「已覆盖」，旁边有「重置」。
@@ -154,6 +158,20 @@ grep -o 'http://127.0.0.1:3080/?token=[A-Za-z0-9_-]*' ~/.dsh/logs/dsh-web.out.lo
 - **某一轮出错中断**：在那一轮里并进去、还没被读到的消息会被拿出来重新回复，不会一直等到对方再发消息。
 
 日志里对应的几行：`restarting the turn to answer both together`、`steering message … (to be answered together)`、`reply held (1/3)`、`merged this one into it`、`a message was still unread after the turn; answering it now`。
+
+### 发消息要等微信收下才算发出（1.5.0 起）
+
+1.4.1 及更早，`send_wechat_text` 把消息放进发送队列就回报「已发送」，真正发送失败时只写一行日志：bot 以为自己回过了，用户那边什么都没收到。1.5.0 起它等这一条真正发出、或者确定发不出去，再回答 bot：
+
+- **发出了**：和以前一样。
+- **存起来了**：微信现在不让 bot 主动发（见下一节），这条已经存着，下次补发；bot 不会再发一遍。
+- **没发出去**：连不上微信的服务器、微信拒收（`ret` 不是 0）这类，回答里写着原因，bot 可以如实告诉用户，或者过一会儿再发。
+- **不确定**：连接在请求中途断了、一直没有回应，这条可能已经到了。回答让 bot 不要再发，免得用户收到两遍。
+
+另外两处：
+
+- **建连等得更久**：Node 连一个地址时每个地址只等 250–500 ms，网络延迟高时，到微信服务器的连接还没建好就放弃了，结果是所有回复都发不出去。插件加载时把它调到 2 秒（只调大、不调小，这是整个 DSH 进程的设置），启动日志 `network: connecting now waits up to 2000 ms per address`。
+- **只在连接根本没建立时自动重发**：拒绝连接、超时、网络不通、域名解析失败时，过 0.5 秒、1.5 秒各再试一次（日志 `no connection to WeChat … nothing was sent, trying again`）；可能已经送到的一律不重发。
 
 ### 发不出去的消息会存着，下次一起补发
 
@@ -338,6 +356,21 @@ bot 可以查看 Claude Code 会话在做什么，也可以给某个会话捎一
 
 插件还在本机开了一组 HTTP 接口，配合 MCP server 让 Claude Code 反过来读写 DSH 对话、给用户发微信。接口只监听本机，并且每个请求都要令牌。不需要的话，在设置卡片里关掉「开放 MCP 桥（Claude / Codex）」。
 
+### 派活（1.5.0 起）
+
+用户说「开个会话把…做了，做完告诉我」「这个派出去做」这类话时，bot 调 `dispatch_task`：在用户说的文件夹里开一个新的 DSH 会话，把要求连同任务编号发进去，这个会话在网页里自己干活。bot 自己的对话不被占着，用户可以接着聊别的。只有扫码登录的本人能派活。
+
+- **回报**：干活的会话做完、卡住，或者要用户决定时，调 `report_task`。用户在微信上收到「〔任务 #3 做完了〕…」，bot 的对话里也有一份。微信不让 bot 主动发时（用户约 24 小时没说话），回报存起来，下次补发。一轮结束了却没调 `report_task` 的，插件从那一轮的最后一段话补一份回报，任务不会悄悄停下。
+- **bot 的工具**：`dispatch_task`（派活）、`list_tasks`（列出任务和状态）、`task_status`（看一个任务最近说了什么）、`message_task`（把用户的话转进去；用户的原话和 bot 自己的补充分开写）、`cancel_task`（停掉，连同它在 DSH 里开的子代理）。
+- **干活的会话不在网页上提问**：DSH 自带的提问卡片只在网页上弹，一直等到有人回答，没人看着就卡住了。这些会话（和它们开的子代理）拿不到提问工具，要问就用 `report_task` 问，问完停下；用户在微信上回答，bot 用 `message_task` 转进去。
+- **模型**：默认用设置卡片上的「派活默认模型」和「派活思考等级」，空着用网页的默认模型。用户派活时点名了别的模型（比如「用 xxx 最高档」），就只给这个任务用那个；名字对不上时不开会话、不占编号，bot 会如实说。模型只设在那个会话上，**不改网页的默认模型**。bot 回执里写的是这个会话实际用的模型。
+- **派给 Codex**：用户点名要 Codex 时，`dispatch_task` 用 `codex exec` 在一个单独的 Codex 对话里做（这台电脑上要有 Codex 命令行，并且登录过）。它在后台自己的进程里跑，DSH 重启也不会停；跑完读它最后一条消息当回报。`message_task` 在同一个对话上接着做，`cancel_task` 停掉它。权限是 Codex 的 `--approve-for-me`：只能写那个文件夹，要额外权限时交给 Codex 自己的自动审核，不问用户。Codex 拿不到 DSH 环境里像密钥的变量。
+- **重启 DSH 时**：正在跑的 DSH 任务那一轮会被打断，DSH 起来后插件告诉用户哪几个被打断了（插件就地重载不算）。Codex 任务不受影响，DSH 停着时跑完的，起来后补报。
+- **会话被归档、被停下**：bot 再往里转话会直接说转不进去；回报里写清楚是「会话被归档」「被停下了」还是「DSH 没让这一轮跑」。
+- **记录**：任务表 `~/.dsh/clawbot/tasks.jsonl`（0600），编号从 1 往上数、不复用；Codex 任务每一轮的输出在 `~/.dsh/clawbot/tasks/<编号>/`。
+
+MCP 桥的本机接口多了一条 `POST /plugins/clawbot/mcp/create`：在一个文件夹里开新会话（模型、标题、第一句话），模型同样只设在那个会话上。`clawbot-mcp` 还没有对应的工具，要用就带着 MCP 令牌直接调这个接口。
+
 ### DSH 的 Session Log 上传（DSH 自己的设置，跟本插件无关，但用户应该知道）
 
 DSH「设置 → 通用设置」里有一项「在使用官方模型 API 时上传 Session Log」，默认开。开着时，每次调用 DeepSeek 官方 API 都会附带该对话还没上传过的那部分日志，累计下来就是整份对话，包括工具调用和结果。bot 使用 DeepSeek 官方模型时，整段微信对话都在其中；即使 bot 换成了别家模型，插件派出的子任务仍然固定使用 DeepSeek 官方模型，交给子任务的那部分内容也会上传。用户介意的话可以关掉；注意关闭期间的内容会在重新打开时一次性补传。
@@ -442,7 +475,7 @@ legacy reminder schedule-7 carried over as schedule-3f2a9c1e-… (due 2026-10-01
 | 日志 `skipping profile bundle "wechat-clawbot": … incompatible with dsh …` | 版本门禁：插件声明的范围不包含当前 DSH 版本。本插件声明支持 0.1.7 到 0.2.x（`^0.1.7-rc.1 \|\| ^0.2.0-rc.1`）；DSH 更旧或更新时要先换 DSH 版本 |
 | 网页只剩「Failed to load plugins」，下面列着 `pending (waiting for service: X)` | 某个插件（不一定是本插件）的浏览器端依赖了当前版本没有的服务 X。升级或禁用那个插件 |
 | 网页只有一行 401 文本 | 打开时没带 token，不是故障，见第 4 节 |
-| （macOS）「完全磁盘访问权限」里已经打开了 DeepSeek Harness，bot 还是读不到「下载」「桌面」这些文件夹里的文件；卡片写着「DSH 是在开之前启动的」 | 正在跑 bot 的 DSH 是开权限之前启动的，还没重启。常见于 DSH 由 launchd 在后台运行（比如 agent 用 `launchctl submit` 拉起的 `dsh web`）：它和桌面版是两个进程，点「退出并重新打开」只重启了桌面版。点卡片「电脑权限」那一行的「重启 DSH」，或者运行 `launchctl kickstart -k gui/$(id -u)/<label>`（label 用 `launchctl list \| grep -i -E 'dsh\|clawbot'` 找）。验证：日志里出现 `permissions: full disk access granted` |
+| （macOS）「完全磁盘访问权限」里已经打开了 DeepSeek Harness，bot 还是读不到「下载」「桌面」这些文件夹里的文件；卡片写着「DSH 是在开之前启动的」 | 正在跑 bot 的 DSH 是开权限之前启动的，还没重启。常见于 DSH 由 launchd 在后台运行（比如 agent 用 `launchctl submit` 拉起的 `dsh web`）：它和桌面版是两个进程，点「退出并重新打开」只重启了桌面版。点卡片「电脑权限」那一行的「重启 DSH」，或者运行 `launchctl kickstart -k gui/$(id -u)/<label>`（label 用 `launchctl list \| grep -i -E 'dsh\|clawbot'` 找；只在 DSH 自己就是那个任务时管用。小鲸鱼拉起的 DSH 要在小鲸鱼面板里点「重启服务」，重启小鲸鱼本身不会重启 DSH）。验证：日志里出现 `permissions: full disk access granted` |
 | （macOS）bot 读文件的命令卡住；或者 Mac 上反复弹「……想访问"下载"文件夹中的文件」这类窗口，名字是终端或别的程序 | 没给启动 DSH 的程序开「完全磁盘访问权限」：每个受保护的文件夹（下载、桌面、文稿、照片图库……）都要有人在 Mac 前点「允许」，没人点命令就一直等。看卡片「电脑权限」那一行，照着开一次。启动 DSH 的程序没有正式签名时（比如自己编译的、Homebrew 的 node），它每更新一次就要再开一次 |
 | `POST` 某个接口回 405 | 那条路由根本没有注册（401 才是「路由在，但没通过认证」） |
 | DSH 重启或插件重载时正好收着几条微信，有一条没回（1.4.0 及更早） | 旧版先记下「读到哪了」再处理这一批消息，处理到一半进程退出，这一批剩下的就跳过了，手机上显示已发出、bot 这边也没有记录。1.4.1 起处理完一批才记进度，重启后这一批会再收一次，已经处理过的按消息编号跳过（记着最近 500 条，`<state>/openclaw-weixin/accounts/<账号>.sync.json.seen.json`） |
@@ -458,6 +491,7 @@ legacy reminder schedule-7 carried over as schedule-3f2a9c1e-… (due 2026-10-01
 | 日志 `contains legacy reminders; recreate active reminders with schedule_create` | rc.2 的固定提示，每次启动都会打。看到过 `carried over` 就没事 |
 | 日志 `disabling profile plugin row "subagent-acp-claude"` | `dsh-subagent-acp` 和 DSH 版本不一致。升到同号版本 |
 | 定时提醒迟到 | 电脑睡眠了。提醒的计时器在 DSH 进程里，进程被冻结就不会响，唤醒后才补发 |
+| bot 以为自己回过了，微信里却一条回复都没有；日志 `sendTextTo: failed … fetch failed`，原因是 `ETIMEDOUT` | 1.4.1 及更早：发送工具把消息放进队列就回报「已发送」，真正发送失败时只写一行日志。常见的失败是连不上微信的服务器：Node 建连时每个地址只等 250–500 ms，网络延迟高时连接还没建好就放弃了。1.5.0 起发送工具等这一条真正发出才回答，没发出时把原因告诉 bot；每个地址等 2 秒（启动日志 `network: connecting now waits up to 2000 ms per address`）；连接根本没建立时再试两次（日志 `no connection to WeChat … nothing was sent, trying again`），可能已经送到的一律不重发 |
 | 提醒或通知到点没收到，日志 `sendMessage ret=-2 errmsg=prepare failed` | 用户有一段时间（约 24 小时）没给 bot 发消息，微信不让 bot 主动发。消息已经存着，用户下次发消息、bot 回复之后会合并补发，见第 6 节 |
 | 在 DSH 0.2.1 上 bot 设不了提醒 | 0.2.1 起提醒工具由 standard / cordis / ptc 预设提供，「极简」预设没有：看全局默认预设是不是被改成了极简，见[已知问题](#已知问题) |
 | 在 DSH 0.2.1 上 bot 反问「你说的是哪个时区」 | 插件早于 1.3.0：升到 1.3.0 或更新，它会把 DSH 0.2.1 的时间读数挡在微信会话外 |
