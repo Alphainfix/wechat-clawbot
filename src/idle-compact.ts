@@ -18,9 +18,18 @@
  *
  * Best effort throughout: every failure is logged and swallowed — the host's
  * pre-step compaction is still there as the fallback.
+ *
+ * A compaction under way gives way to the person (audit B6): a message, a new
+ * turn or anything else that wakes the session (noteActivity) cancels it at
+ * once, and the message is answered without waiting for it. Before, it ran to
+ * its end (19 to 174 s in the logs) or to its 3-minute limit while the message
+ * waited. If the history is still too long, the host's own compaction before
+ * the next model call takes over.
  */
 import { logger } from "./ilink/util/logger.js";
 
+/** The longest an idle compaction may run. */
+export const IDLE_COMPACT_LIMIT_MS = 180_000;
 /** Quiet period after the last turn before the size is checked. */
 export const IDLE_COMPACT_DELAY_MS = 10 * 60 * 1000;
 /** Compact once the last request reached this share of the host's threshold. */
@@ -70,6 +79,8 @@ export class IdleCompactor {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private running = false;
   private disposed = false;
+  /** Cancels the compaction under way (noteActivity, dispose). */
+  private stop: AbortController | undefined;
 
   constructor(deps: IdleCompactDeps) {
     this.deps = deps;
@@ -87,14 +98,28 @@ export class IdleCompactor {
     this.timer = timer;
   }
 
-  /** Something happened (a message, a new turn): the session is not quiet. */
+  /** Something happened (a message, a new turn): the session is not quiet, and a compaction under way stops. */
   noteActivity(): void {
     this.clear();
+    this.cancel("a message came in");
   }
 
   dispose(): void {
     this.disposed = true;
     this.clear();
+    this.cancel("the plugin stopped");
+  }
+
+  /** Whether a compaction is under way (for tests and logs). */
+  get compacting(): boolean {
+    return this.running;
+  }
+
+  private cancel(why: string): void {
+    const stop = this.stop;
+    if (stop === undefined || stop.signal.aborted) return;
+    logger.info(`idle-compact: stopped, ${why}; the host compacts before its next model call if it still has to`);
+    stop.abort(new Error(`idle compaction stopped: ${why}`));
   }
 
   /** Whether a quiet-period check is pending (for tests and logs). */
@@ -129,21 +154,27 @@ export class IdleCompactor {
     // The threshold lookup awaited; the owner may have written meanwhile.
     if (this.disposed || this.deps.isBusy()) return;
     this.running = true;
+    const stop = new AbortController();
+    this.stop = stop;
     try {
       logger.info(`idle-compact: last request ${used} tokens >= ${trigger} (${basis}); compacting while idle`);
-      const result = await this.deps.compact(AbortSignal.timeout(180_000));
-      if (result === undefined) {
-        logger.info("idle-compact: /compact is not available for this session; leaving it to the host's pre-step compaction");
-      } else if (result.ok) {
+      const result = await this.deps.compact(AbortSignal.any([stop.signal, AbortSignal.timeout(IDLE_COMPACT_LIMIT_MS)]));
+      if (result?.ok === true) {
+        // Done, even if a message came in just as it finished.
         this.deps.onCompacted?.();
         logger.info(`idle-compact: done — ${result.text}`);
+      } else if (stop.signal.aborted) {
+        // Given way to a message (noteActivity, logged there): the host's own compaction takes over if needed.
+      } else if (result === undefined) {
+        logger.info("idle-compact: /compact is not available for this session; leaving it to the host's pre-step compaction");
       } else {
         logger.warn(`idle-compact: /compact declined — ${result.text}`);
       }
     } catch (err) {
-      logger.warn(`idle-compact: failed: ${String(err)}`);
+      if (!stop.signal.aborted) logger.warn(`idle-compact: failed: ${String(err)}`);
     } finally {
       this.running = false;
+      if (this.stop === stop) this.stop = undefined;
     }
   }
 }

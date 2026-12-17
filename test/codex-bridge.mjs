@@ -15,6 +15,8 @@ import { CodexAppServer, CodexRpcError } from "../lib/codex-rpc.js";
 import { CodexProgressStore } from "../lib/codex-progress.js";
 import { ClawbotMcpClient } from "../lib/mcp-server.js";
 import { registerMcpRoutes } from "../lib/mcp-route.js";
+import { registerInboxRoute } from "../lib/inbox-route.js";
+import { ensureInboxToken } from "../lib/inbox.js";
 import { normalizeConfig, HOT_FIELDS } from "../lib/config.js";
 
 const ID_A = "11111111-1111-4111-8111-111111111111";
@@ -402,8 +404,8 @@ test("real RPC notifications preserve terminal states and withdraw cancelled WeC
       const progress = new CodexProgressStore();
       let cancelled = false;
       const peer = new CodexPeer({ ...config("stdio"), codexBinary: bin }, progress, {
-        askWechat: (_question, signal) => new Promise((resolve) => {
-          signal.addEventListener("abort", () => { cancelled = true; resolve(null); }, { once: true });
+        askOwner: (_question, _timeoutMs, signal) => new Promise((resolve) => {
+          signal.addEventListener("abort", () => { cancelled = true; resolve({ status: "stopped" }); }, { once: true });
         }),
       });
       try {
@@ -417,6 +419,138 @@ test("real RPC notifications preserve terminal states and withdraw cancelled WeC
         if (state === "failed") assert.match(progress.list(ID_A)[0].summary, /Synthetic failure/);
       } finally { peer.close(); }
     }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Codex permission requests: the same readable question as DSH's, the strict yes, and the owner hears what became of them (G1c)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "clawbot-codex-ask-"));
+  try {
+    const bin = join(dir, "codex-ask");
+    const answersLog = join(dir, "answers.jsonl");
+    const RLO = String.fromCodePoint(0x202e);
+    const command = `echo ok\nrm -rf ~/Documents ${RLO}txt.exe`;
+    await writeFile(bin, `#!${process.execPath}\n
+      import { createInterface } from 'node:readline';
+      import { appendFileSync } from 'node:fs';
+      const write = value => process.stdout.write(JSON.stringify(value) + '\\n');
+      const record = ${JSON.stringify(thread())};
+      createInterface({ input: process.stdin }).on('line', line => {
+        const m = JSON.parse(line);
+        if (m.method === 'initialize') write({ id: m.id, result: {} });
+        if (m.method === 'thread/read' || m.method === 'thread/resume') write({ id: m.id, result: { thread: record } });
+        if (m.method === 'turn/start') {
+          const turn = { id: 'ask-turn', status: 'inProgress', items: [] };
+          write({ id: m.id, result: { turn } });
+          const base = { threadId: record.id, turnId: turn.id };
+          write({ method: 'item/started', params: { ...base, item: { type: 'fileChange', id: 'fc-1', status: 'inProgress',
+            changes: [{ path: '/w/notes.txt', kind: { type: 'add' }, diff: '+hi' }, { path: 'src/b.ts', kind: { type: 'update', move_path: null }, diff: '' }] } } });
+          write({ id: 'q-cmd', method: 'item/commandExecution/requestApproval', params: { ...base, itemId: 'cmd-1', command: ${JSON.stringify(command)}, cwd: '/w', reason: 'needs \\nmore' } });
+          write({ id: 'q-file', method: 'item/fileChange/requestApproval', params: { ...base, itemId: 'fc-1', grantRoot: '/w' } });
+          write({ id: 'q-late', method: 'item/commandExecution/requestApproval', params: { ...base, itemId: 'cmd-2', command: ['git', 'push', 'LATE'] } });
+          write({ id: 'q-blind', method: 'item/fileChange/requestApproval', params: { ...base, itemId: 'unknown-item' } });
+        }
+        if (m.id !== undefined && m.method === undefined) appendFileSync(${JSON.stringify(answersLog)}, JSON.stringify(m) + '\\n');
+      });
+    `, { mode: 0o700 });
+    const asked = [];
+    const told = [];
+    const peer = new CodexPeer({ ...config("stdio"), codexBinary: bin, approvalTimeoutMs: 600_000 }, new CodexProgressStore(), {
+      askOwner: async (question, timeoutMs) => {
+        asked.push({ question, timeoutMs });
+        if (question.includes("LATE")) return { status: "timeout" };
+        if (question.includes("还要放开写入的目录")) return { status: "answered", reply: "同意" };
+        if (question.includes("看不到是哪些文件")) return { status: "answered", reply: "好" };
+        return { status: "answered", reply: "ok" };
+      },
+      tellOwner: (text) => told.push(text),
+    });
+    try {
+      await peer.send(ID_A, "Run tests");
+      let lines = [];
+      for (let attempt = 0; attempt < 200 && lines.length < 4; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        lines = await readFile(answersLog, "utf-8").then((t) => t.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))).catch(() => []);
+      }
+      const decision = (id) => lines.find((m) => m.id === id)?.result?.decision;
+      const cmd = asked.find((a) => a.question.includes("运行命令：echo ok"))?.question ?? "";
+      const BS = String.fromCharCode(92);
+      assert.deepEqual(cmd.split("\n"), [
+        "【Codex 权限请求】", "工具：Codex（运行命令）",
+        `要做的事：运行命令：echo ok ⏎ rm -rf ~/Documents ${BS}u{202E}txt.exe（在 /w 里）`,
+        "原因：needs ⏎ more", "请回复：同意 / 拒绝（10 分钟内不回就按拒绝）",
+      ], cmd);
+      assert.ok(!/[\p{Cc}\p{Cf}]/u.test(cmd.replace(/\n/g, "")), "no control or format character reaches WeChat as it is");
+      const file = asked.find((a) => a.question.includes("还要放开写入的目录"))?.question ?? "";
+      assert.match(file, /^【Codex 权限请求】\n工具：Codex（改文件）\n要做的事：改文件：新建 \/w\/notes\.txt、改 src\/b\.ts\n还要放开写入的目录：\/w\n原因：（没有给）\n/, file);
+      assert.match(asked.find((a) => a.question.includes("LATE"))?.question ?? "", /要做的事：运行命令：git push LATE\n/);
+      assert.match(asked.find((a) => a.question.includes("看不到是哪些文件"))?.question ?? "", /\n要做的事：改文件，但看不到是哪些文件，建议回「拒绝」，或者去 Codex 里看。\n/);
+      assert.ok(asked.every((a) => a.timeoutMs === 600_000), "a permission request waits approvalTimeoutMs");
+      assert.equal(decision("q-cmd"), "decline", "ok is not a yes");
+      assert.equal(decision("q-blind"), "decline", "好 is not a yes");
+      assert.equal(decision("q-file"), "accept", "同意 is");
+      assert.equal(decision("q-late"), "decline", "time running out is a no");
+      assert.deepEqual([...told].sort(), ["刚才那条 Codex 权限请求 10 分钟没人回，按拒绝处理了，没有执行。", "已拒绝。", "已拒绝。", "已批准。"].sort(), told.join(" | "));
+    } finally { peer.close(); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Codex permission requests (G1c-R2): input for a running command, the network, a move, and a patch that changed before the request", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "clawbot-codex-kinds-"));
+  try {
+    const bin = join(dir, "codex-kinds");
+    const answersLog = join(dir, "answers.jsonl");
+    await writeFile(bin, `#!${process.execPath}\n
+      import { createInterface } from 'node:readline';
+      import { appendFileSync } from 'node:fs';
+      const write = value => process.stdout.write(JSON.stringify(value) + '\\n');
+      const record = ${JSON.stringify(thread())};
+      createInterface({ input: process.stdin }).on('line', line => {
+        const m = JSON.parse(line);
+        if (m.method === 'initialize') write({ id: m.id, result: {} });
+        if (m.method === 'thread/read' || m.method === 'thread/resume') write({ id: m.id, result: { thread: record } });
+        if (m.method === 'turn/start') {
+          const turn = { id: 'kinds-turn', status: 'inProgress', items: [] };
+          write({ id: m.id, result: { turn } });
+          const base = { threadId: record.id, turnId: turn.id };
+          write({ method: 'item/started', params: { ...base, item: { type: 'fileChange', id: 'fc-2', status: 'inProgress',
+            changes: [{ path: '/w/old.txt', kind: { type: 'update', move_path: null }, diff: '' }] } } });
+          write({ method: 'item/fileChange/patchUpdated', params: { ...base, itemId: 'fc-2',
+            changes: [{ path: '/w/old.txt', kind: { type: 'update', move_path: '/w/new.txt' }, diff: '' }, { path: '/w/extra.txt', kind: { type: 'add' }, diff: '+x' }] } });
+          write({ id: 'q-move', method: 'item/fileChange/requestApproval', params: { ...base, itemId: 'fc-2' } });
+          write({ id: 'q-stdin', method: 'item/commandExecution/requestApproval', params: { ...base, itemId: 'cmd-3', approvalId: 'stdin-1', kind: 'writeStdin', command: 'python3 -i', cwd: '/w' } });
+          write({ id: 'q-net', method: 'item/commandExecution/requestApproval', params: { ...base, itemId: 'cmd-4', kind: 'command', command: 'npm install', cwd: '/w',
+            networkApprovalContext: { host: 'registry.npmjs.org', protocol: 'https' } } });
+        }
+        if (m.id !== undefined && m.method === undefined) appendFileSync(${JSON.stringify(answersLog)}, JSON.stringify(m) + '\\n');
+      });
+    `, { mode: 0o700 });
+    const asked = [];
+    const peer = new CodexPeer({ ...config("stdio"), codexBinary: bin, approvalTimeoutMs: 600_000 }, new CodexProgressStore(), {
+      askOwner: async (question) => {
+        asked.push(question);
+        return { status: "answered", reply: question.includes("往正在运行的命令") ? "拒绝" : "同意" };
+      },
+      tellOwner: () => {},
+    });
+    try {
+      await peer.send(ID_A, "Rename and install");
+      let lines = [];
+      for (let attempt = 0; attempt < 200 && lines.length < 3; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        lines = await readFile(answersLog, "utf-8").then((t) => t.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))).catch(() => []);
+      }
+      const decision = (id) => lines.find((m) => m.id === id)?.result?.decision;
+      const move = asked.find((q) => q.includes("工具：Codex（改文件）")) ?? "";
+      assert.match(move, /\n要做的事：改文件：改名 \/w\/old\.txt → \/w\/new\.txt、新建 \/w\/extra\.txt\n/, "the files of the patch as updated last, the move with both paths");
+      const stdin = asked.find((q) => q.includes("往正在运行的命令")) ?? "";
+      assert.match(stdin, /^【Codex 权限请求】\n工具：Codex（往运行中的命令输入）\n要做的事：往正在运行的命令（python3 -i）里输入内容，看不到具体输入，建议回「拒绝」，或者去 Codex 里看。\n/, stdin);
+      assert.ok(!/运行命令：/.test(stdin), "input for a running command is not told as running a command");
+      const net = asked.find((q) => q.includes("npm install")) ?? "";
+      assert.match(net, /\n要做的事：运行命令：npm install（在 \/w 里）\n还要联网：registry\.npmjs\.org（https）\n/, net);
+      assert.equal(decision("q-move"), "accept");
+      assert.equal(decision("q-stdin"), "decline");
+      assert.equal(decision("q-net"), "accept");
+    } finally { peer.close(); }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -486,6 +620,8 @@ test("MCP stdio exposes WeChat session, owner-only notification and authenticate
       getAccount: () => ({ configured: true, userId: "linked-owner" }),
       sendText: async (to, text) => sent.push({ to, text }),
     });
+    // The bot's inbox (inbox-route.ts), for dsh_inbox_post / dsh_inbox_status.
+    registerInboxRoute(ctx, { inbox: true, inboxName: "helper", inboxVaults: [] });
     server = createServer((req, res) => {
       const handler = routes.get(new URL(req.url, "http://localhost").pathname);
       if (!handler) { res.writeHead(404); res.end(); return; }
@@ -496,11 +632,12 @@ test("MCP stdio exposes WeChat session, owner-only notification and authenticate
     const tokenFile = join(dir, "mcp-token");
     const token = (await readFile(tokenFile, "utf8")).trim();
     const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([, value]) => typeof value === "string"));
-    const env = { ...baseEnv, CLAWBOT_DSH_URL: url, CLAWBOT_MCP_TOKEN_FILE: tokenFile };
+    const inboxToken = ensureInboxToken();
+    const env = { ...baseEnv, CLAWBOT_DSH_URL: url, CLAWBOT_MCP_TOKEN_FILE: tokenFile, CLAWBOT_INBOX_TOKEN_FILE: join(dir, "inbox-token") };
     mcp = new Client({ name: "offline-test", version: "1.0.0" });
     await mcp.connect(new StdioClientTransport({ command: process.execPath, args: ["lib/mcp-cli.js"], env, stderr: "pipe" }));
     const listed = await mcp.listTools();
-    assert.equal(listed.tools.length, 7);
+    assert.equal(listed.tools.length, 9);
     // Codex asks before a call only when the hints say so: driving a DSH agent
     // and messaging the owner must never be marked closed-world/non-destructive.
     const hints = (name) => listed.tools.find((tool) => tool.name === name).annotations;
@@ -509,7 +646,10 @@ test("MCP stdio exposes WeChat session, owner-only notification and authenticate
     assert.equal(hints("dsh_notify_wechat").readOnlyHint, false);
     assert.equal(hints("dsh_notify_wechat").openWorldHint, true);
     assert.equal(hints("dsh_report_codex_progress").openWorldHint, false);
-    for (const name of ["dsh_list_sessions", "dsh_get_wechat_session", "dsh_read_session", "dsh_read_codex_progress"]) {
+    // A job in the bot's inbox is work done later with the computer's permissions: it must prompt like driving a session.
+    assert.equal(hints("dsh_inbox_post").destructiveHint, true);
+    assert.equal(hints("dsh_inbox_post").openWorldHint, true);
+    for (const name of ["dsh_list_sessions", "dsh_get_wechat_session", "dsh_read_session", "dsh_read_codex_progress", "dsh_inbox_status"]) {
       assert.equal(hints(name).readOnlyHint, true, name);
     }
     const resource = await mcp.readResource({ uri: "clawbot://wechat-session" });
@@ -525,6 +665,23 @@ test("MCP stdio exposes WeChat session, owner-only notification and authenticate
     const invalid = await mcp.callTool({ name: "dsh_notify_wechat", arguments: { text: "  " } });
     assert.equal(invalid.isError, true);
     assert.equal(sent.length, 1);
+
+    // The inbox: a job is posted with the inbox's own token, under the MCP client's name, and can be checked and withdrawn.
+    const posted = await mcp.callTool({ name: "dsh_inbox_post", arguments: { text: "Run the tests and tell me how it went", title: "Tests" } });
+    assert.equal(posted.isError, undefined, posted.content?.[0]?.text);
+    assert.equal(posted.structuredContent.item.state, "submitted");
+    assert.equal(posted.structuredContent.item.source, "offline-test", "the board says which client sent it");
+    assert.match(posted.structuredContent.id, /^[0-9a-f-]{36}$/);
+    const jobId = posted.structuredContent.id;
+    const states = await mcp.callTool({ name: "dsh_inbox_status", arguments: { ids: [jobId, "never-sent"] } });
+    assert.deepEqual(states.structuredContent.items.map((i) => i.state), ["submitted", "unknown"]);
+    const withdrawn = await mcp.callTool({ name: "dsh_inbox_post", arguments: { id: jobId, cancel: true } });
+    assert.equal(withdrawn.structuredContent.item.state, "canceled");
+    const noText = await mcp.callTool({ name: "dsh_inbox_post", arguments: { title: "nothing to do" } });
+    assert.equal(noText.isError, true);
+    assert.equal(sent.length, 1, "posting a job never messages the owner by itself");
+    // (The route reads the token file on every request, so it is the server's too: a wrong token is test/inbox.mjs's.)
+    assert.equal(JSON.stringify([posted, states, withdrawn]).includes(inboxToken), false, "the inbox token never shows in a result");
 
     const report = await mcp.callTool({ name: "dsh_report_codex_progress", arguments: {
       threadId: ID_A, cwd: "/workspace/alpha", state: "completed", summary: "Build and tests passed",

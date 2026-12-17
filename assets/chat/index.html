@@ -1,0 +1,2266 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>聊天</title>
+<style>
+/* 和桌宠旁边那个小聊天框一个样子：
+   圆角 15、靠说话人那一角 5 的气泡，你的浅绿、bot 的白，0.5 像素的淡描边；暖棕色的小药丸；胶囊输入框配橘色的发送键。
+   颜色都是下面这些变量：桌宠用这里的默认值；网页（DSH 的「微信 Bot」页，html.web）由接头换成 DSH 主题的颜色 */
+:root{--me:#95ec69;--accent:#ec5a2f;--accent-soft:#f2b9a4;--chip:#6a514a;--hair:rgba(0,0,0,.09);--muted:#8c7f79;
+  --text:#111;--field-text:#1d1d1f;--faint:#9a8b84;--placeholder:#a2948d;--on-accent:#fff;--accent-text:#d4542b;
+  --bg:linear-gradient(160deg,#f8ece5 0%,#f1e7ea 52%,#e7eaf4 100%);--bar:rgba(255,255,255,.38);--bar-line:rgba(0,0,0,.07);
+  --field:rgba(255,255,255,.92);--field-line:rgba(0,0,0,.12);--focus:rgba(236,90,47,.16);--seg:rgba(255,255,255,.62);--seg-line:rgba(0,0,0,.1);
+  --chip-bg:rgba(255,255,255,.85);--bot:#fff;--me-text:inherit;--src:rgba(0,0,0,.42);--surface:#fff;--img-bg:#efe9e5;
+  --panel:#faf6f4;--panel-clear:rgba(250,246,244,0);--quote-bg:rgba(255,255,255,.62);--quote-line:rgba(0,0,0,.06);--typing:#c4b8b2;
+  --tint:rgba(236,90,47,.12);--mark:rgba(236,90,47,.18);--ring:rgba(236,90,47,.28);--ring-clear:rgba(236,90,47,0);--hover-ring:rgba(236,90,47,.45);
+  --lift:rgba(70,30,15,.05);--lift-2:rgba(70,30,15,.08);--lift-3:rgba(70,30,15,.07);--card-line:rgba(0,0,0,.08);
+  --composer:rgba(255,255,255,.97);--composer-line:rgba(0,0,0,.1);--shade:rgba(24,16,12,.84);--banner:#fff4e5;--banner-text:#8a4b12;
+  color-scheme:light}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{display:flex;flex-direction:column;color:var(--text);background:var(--bg);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue","Microsoft YaHei UI","Segoe UI",sans-serif,"Segoe UI Emoji";-webkit-user-select:none;user-select:none}
+.bar{display:flex;gap:8px;align-items:center;padding:8px 12px;flex:none;
+  background:var(--bar);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);box-shadow:0 .5px 0 var(--bar-line)}
+.bar .q{flex:1;min-width:0;position:relative}
+.bar .q svg{position:absolute;left:11px;top:50%;width:12px;height:12px;margin-top:-6px;color:var(--placeholder);pointer-events:none}
+.bar input{width:100%;height:30px;border:0;border-radius:15px;padding:0 12px 0 30px;font-size:13px;color:var(--field-text);outline:none;
+  background:var(--field);box-shadow:0 0 0 .5px var(--field-line);-webkit-user-select:text;user-select:text}
+.bar input::placeholder{color:var(--placeholder)}
+.bar input:focus{box-shadow:0 0 0 .5px var(--field-line),0 0 0 3px var(--focus)}
+.seg{display:flex;flex:none;padding:2px;border-radius:15px;background:var(--seg);box-shadow:0 0 0 .5px var(--seg-line)}
+.seg button{border:0;background:transparent;color:var(--chip);font:12px/1 inherit;font-family:inherit;padding:6px 11px;border-radius:13px;cursor:pointer}
+.seg button.on{background:var(--accent);color:var(--on-accent)}
+.main{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
+.banner{display:none;flex:none;margin:8px 14px 0;padding:7px 12px;border-radius:10px;font-size:12.5px;line-height:1.5;color:var(--banner-text);background:var(--banner)}
+.banner.open{display:block}
+/* 公告板（clawbot 的收件箱和派出去的活，inbox.ts）：照待办清单的样子，一件一行，左边一个细线小图标说进度，都用淡色。
+   上面那行说个大概、点它收起；点一件，下面用小字露出来处、结果和能做的事；超过 5 件折起其余的 */
+.board{display:none;flex:none;margin:8px 14px 0;font-size:13px;line-height:1.45;max-height:45%;overflow:auto;-webkit-user-select:text;user-select:text}
+.board.open{display:block}
+.board button{border:0;background:none;padding:0;margin:0;font:inherit;color:inherit;cursor:pointer;text-align:left}
+.board .bh{display:flex;align-items:center;gap:5px;padding:0 4px 5px;color:var(--faint);font-size:12px}
+.board .bh svg{width:12px;height:12px;flex:none}
+.board .bh .bchev{transform:rotate(90deg);transition:transform .15s}
+.board.shut .bh .bchev{transform:none}
+.board .bbox{border:.5px solid var(--card-line);border-radius:10px;padding:3px 0}
+.board.shut .bbox{display:none}
+.board .bi{display:flex;align-items:center;gap:9px;width:100%;padding:4px 11px;color:var(--text)}
+.board .bi svg{width:15px;height:15px;flex:none;color:var(--muted)}
+.board .bi.bdone{color:var(--muted)}
+.board .bt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.board .bd{padding:0 11px 6px 35px;color:var(--faint);font-size:12px}
+.board .bw{color:var(--muted);white-space:pre-wrap;word-break:break-word;margin-top:1px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}
+.board .bops{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:3px}
+.board .bops button{color:var(--muted)}
+.board .bops button:hover{color:var(--text);text-decoration:underline}
+.board .bops button:disabled{opacity:.5;cursor:default;text-decoration:none}
+.board .bmore{display:block;padding:3px 11px 2px 35px;color:var(--faint);font-size:12px}
+.board .bmore:hover{color:var(--muted)}
+@keyframes bspin{to{transform:rotate(360deg)}}
+.board .bspin{transform-origin:8px 8px;animation:bspin 1.6s linear infinite}
+/* 任务历史：公告板那一行右边一个小字按钮；公告板最近一天没事时只剩「公告板 · 任务历史」这一行。
+   桌宠的公告板浮窗里没有（从那里打不开聊天记录窗口） */
+.board .btop{display:flex;align-items:flex-start;gap:8px}
+.board .btop .bh{flex:1;min-width:0}
+.board .bh.bidle{cursor:default}
+.board .bhist{flex:none;padding:0 4px 5px;color:var(--faint);font-size:12px}
+.board .bhist:hover{color:var(--muted);text-decoration:underline}
+@media (prefers-reduced-motion:reduce){.board .bspin{animation:none}}
+/* 任务历史的那一页：盖住聊天记录（和搜索结果一样），所有任务按提交时间从新到旧，按天分组；点一件露出来处、要求和结果。
+   类名都以 tk 开头：不和公告板（b…）、聊天记录的类混在一起 */
+.tasks{position:absolute;inset:0;overflow:auto;display:none;padding:0 12px 14px;background:var(--panel);-webkit-user-select:text;user-select:text}
+.tasks.open{display:block}
+.tkhead{position:sticky;top:0;z-index:1;display:flex;align-items:baseline;gap:8px;padding:10px 4px 8px;font-size:12px;color:var(--faint);
+  background:linear-gradient(var(--panel) 72%,var(--panel-clear))}
+.tkhead b{font-weight:600;font-size:13px;color:var(--text)}
+.tkhead .tkx{margin-left:auto;border:0;background:none;padding:0;font:inherit;color:var(--accent-text);cursor:pointer}
+.tkday{padding:12px 4px 5px;font-size:12px;color:var(--faint)}
+.tklist{background:var(--surface);border-radius:12px;box-shadow:0 0 0 .5px var(--card-line);padding:3px 0}
+.tki{display:flex;align-items:center;gap:9px;width:100%;padding:6px 12px;border:0;background:none;margin:0;font:inherit;color:var(--text);cursor:pointer;text-align:left}
+.tki svg{width:15px;height:15px;flex:none;color:var(--muted)}
+.tki.tkdone{color:var(--muted)}
+.tkt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13.5px}
+.tktime{flex:none;font-size:12px;color:var(--faint)}
+.tkd{padding:0 12px 9px 36px;font-size:12.5px;line-height:1.5;color:var(--faint)}
+.tkw{margin-top:4px;color:var(--text);white-space:pre-wrap;word-break:break-word}
+.tkw b{font-weight:600;color:var(--muted);margin-right:5px}
+.tkops{margin-top:4px}
+.tkops button{border:0;background:none;padding:0;font:inherit;color:var(--accent-text);cursor:pointer}
+.tkops button:hover{text-decoration:underline}
+.tkend{padding:14px 4px 4px;font-size:12px;color:var(--faint);text-align:center}
+.tasks .tkspin{transform-origin:8px 8px;animation:bspin 1.6s linear infinite}
+@media (prefers-reduced-motion:reduce){.tasks .tkspin{animation:none}}
+/* 只画公告板（clawbotCaps.boardOnly）：单击桌宠时，对话气泡那一摞最上面的那一块。别的都不画、背景透明，
+   公告板是一张白卡片，和气泡一个样子；四周留 10 点给影子（应用那边按 10 点算浮窗多大、点击穿不穿过去） */
+html.boardonly,html.boardonly body{height:auto;background:transparent;overflow:hidden}
+html.boardonly body{display:block;padding:10px}
+html.boardonly .bar,html.boardonly .composer,html.boardonly .drop,html.boardonly .main>:not(.board){display:none!important}
+html.boardonly .main{display:block}
+html.boardonly .board{margin:0;max-height:calc(100vh - 20px);background:var(--surface);border-radius:14px;padding:7px 0 4px;
+  box-shadow:0 0 0 .5px rgba(0,0,0,.09),0 6px 16px rgba(70,30,15,.12)}
+html.boardonly .board .bh{padding:0 12px 5px}
+html.boardonly .board .bh .bchev{display:none}   /* 桌宠的公告板从按钮点开，一直是展开的，不收起，不要箭头 */
+html.boardonly .board.shut{padding-bottom:7px;width:fit-content;margin:0 auto}   /* 收起时只包住那一行字、居中，像「从…开始」那个小条 */
+html.boardonly .board.shut .bh{padding-bottom:0}
+html.boardonly .board .bbox{border:0;border-radius:0;border-top:.5px solid var(--card-line);padding:4px 0 0}
+.wx{flex:1;overflow:auto;padding:4px 14px 12px;-webkit-user-select:text;user-select:text}
+.note,.older{text-align:center;font-size:12px;color:var(--faint);margin:10px 0 2px}
+.note.empty{font-size:13px;margin:30vh 16px 0}
+.chip{display:table;margin:16px auto 6px;font-size:12px;line-height:1.45;color:var(--chip);background:var(--chip-bg);
+  padding:2px 10px;border-radius:10px;box-shadow:0 0 0 .5px var(--hair)}
+.row{display:flex;flex-direction:column;margin-top:4px}
+.row.turn{margin-top:12px}
+.row.me{align-items:flex-end}
+.row.bot{align-items:flex-start}
+.b{max-width:78%;padding:8px 12px;border-radius:15px;font-size:14px;line-height:1.5;word-break:break-word;white-space:pre-wrap;
+  box-shadow:0 0 0 .5px var(--hair),0 2px 6px var(--lift)}
+.b.bot{background:var(--bot);border-bottom-left-radius:5px}
+.b.me{background:var(--me);color:var(--me-text);border-bottom-right-radius:5px}
+.b .src{display:block;font-size:11px;line-height:1.4;color:var(--src);margin-top:1px;white-space:nowrap}
+.b.photo{padding:0;overflow:hidden;background:var(--surface)}
+.photo-img{width:160px;height:120px;position:relative;background:linear-gradient(180deg,#9ccbff 0%,#d4e9ff 68%,#f4e6cf 100%)}
+.photo-img::after{content:"";position:absolute;left:30px;top:34px;width:92px;height:34px;border-radius:30px;background:#fff;box-shadow:22px -12px 0 6px #fff,-14px 4px 0 -2px #fff}
+/* 真照片：固定大小的方块（图加载出来时页面不会跳），点开看大图 */
+.pic{display:block;width:168px;height:168px;object-fit:cover;cursor:zoom-in;background:var(--img-bg)}
+.lightbox{position:fixed;inset:0;z-index:20;display:none;align-items:center;justify-content:center;background:var(--shade);cursor:zoom-out}
+.lightbox.open{display:flex}
+.lightbox img{max-width:94%;max-height:90%;border-radius:10px;box-shadow:0 12px 40px rgba(0,0,0,.35);background:#2a221e}
+.hit .pic-s{float:right;width:44px;height:44px;object-fit:cover;border-radius:8px;margin:2px 0 4px 10px;background:var(--img-bg)}
+.b.photo .src{padding:4px 10px 6px;background:var(--surface);max-width:160px;overflow:hidden;text-overflow:ellipsis}
+.b.file{display:flex;gap:10px;align-items:center;min-width:210px;white-space:normal}
+.row.me .b.file{background:var(--surface)}
+.file .name{font-size:14px;line-height:1.35;word-break:break-all}
+.file .size{font-size:11px;color:var(--src);margin-top:1px}
+.file .ic{width:34px;height:40px;border-radius:7px;flex:none;margin-left:auto;display:flex;align-items:center;justify-content:center;
+  background:var(--tint);color:var(--accent-text);font-size:10px;font-weight:700;letter-spacing:.3px}
+.quote{max-width:78%;margin-top:4px;font-size:12px;line-height:1.45;color:var(--muted);background:var(--quote-bg);
+  padding:3px 9px;border-radius:10px;box-shadow:0 0 0 .5px var(--quote-line);
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-wrap;word-break:break-word}
+.quote.jump{cursor:pointer}
+.quote.jump:hover{color:var(--text)}
+/* 一条消息：气泡加旁边的小按钮（引用）。按钮平时藏着，鼠标移上来、或者点一下气泡（触屏）才出来 */
+.line{display:flex;align-items:center;gap:6px;width:100%}
+.row.me .line{flex-direction:row-reverse}
+.line .b{max-width:78%}
+.acts{flex:none;display:flex;gap:4px;opacity:0;transition:opacity .12s}
+.row:hover .acts,.row.act-on .acts,.acts:focus-within{opacity:1}
+.act{border:0;background:var(--chip-bg);color:var(--chip);font:12px/1 inherit;font-family:inherit;padding:5px 9px;border-radius:10px;cursor:pointer;
+  box-shadow:0 0 0 .5px var(--hair);-webkit-user-select:none;user-select:none}
+.act:hover{color:var(--accent-text)}
+@media (hover:none){.acts{opacity:0}.row.act-on .acts{opacity:1}}
+/* 输入框上面：正在引用哪一条、要发的图片和文件 */
+.quoting{display:none;align-items:center;gap:8px;margin:0 4px 6px;padding:4px 4px 4px 12px;border-radius:12px;font-size:12.5px;line-height:1.5;
+  color:var(--muted);background:var(--quote-bg);box-shadow:0 0 0 .5px var(--quote-line)}
+.quoting.open{display:flex}
+.quoting .qt{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.x{flex:none;width:22px;height:22px;border:0;border-radius:50%;background:transparent;color:var(--muted);font:16px/22px inherit;font-family:inherit;padding:0;cursor:pointer}
+.x:hover{background:var(--tint);color:var(--text)}
+.tray{display:none;flex-wrap:wrap;gap:8px;margin:0 4px 8px}
+.tray.open{display:flex}
+.att{position:relative;display:flex;align-items:center;gap:8px;height:56px;border-radius:12px;background:var(--surface);box-shadow:0 0 0 .5px var(--card-line)}
+.att img{width:56px;height:56px;border-radius:12px;object-fit:cover;display:block}
+.att.file{padding:0 30px 0 10px;max-width:240px}
+.att .ic{width:28px;height:34px;font-size:9px}
+.att .name{font-size:12.5px;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:150px}
+.att .size{font-size:11px;color:var(--src)}
+.att .x{position:absolute;top:-7px;right:-7px;width:20px;height:20px;font-size:13px;line-height:20px;background:var(--surface);box-shadow:0 0 0 .5px var(--card-line),0 2px 6px var(--lift-2)}
+.attach{width:30px;height:30px;border:0;border-radius:50%;flex:none;display:none;align-items:center;justify-content:center;cursor:pointer;
+  background:transparent;color:var(--muted);padding:0;margin-left:-10px}
+.attach.on{display:flex}
+.attach.on ~ .attach.on{margin-left:0}
+.attach:hover{background:var(--tint);color:var(--accent-text)}
+.attach svg{width:16px;height:16px}
+.att img[data-open]{cursor:zoom-in}
+.drop{position:fixed;inset:0;z-index:15;display:none;align-items:center;justify-content:center;pointer-events:none;
+  background:color-mix(in srgb,var(--accent) 8%,transparent);box-shadow:inset 0 0 0 2px var(--accent);font-size:15px;color:var(--accent-text)}
+.drop.open{display:flex}
+.drop span{padding:10px 18px;border-radius:999px;background:var(--surface);box-shadow:0 0 0 .5px var(--card-line),0 6px 20px var(--lift-2)}
+.b.file a{color:inherit;text-decoration:none}
+.b.file.dl{cursor:pointer}
+.typing{display:inline-flex;gap:4px;padding:7px 2px}
+.typing i{width:6px;height:6px;border-radius:50%;background:var(--typing);animation:dot 1.1s infinite ease-in-out}
+.typing i:nth-child(2){animation-delay:.16s}.typing i:nth-child(3){animation-delay:.32s}
+@keyframes dot{0%,80%,100%{transform:translateY(0);opacity:.5}40%{transform:translateY(-4px);opacity:1}}
+.row.flash .b{animation:flash 1.8s ease-out}
+@keyframes flash{0%,35%{box-shadow:0 0 0 .5px var(--hair),0 0 0 4px var(--ring)}100%{box-shadow:0 0 0 .5px var(--hair),0 0 0 4px var(--ring-clear)}}
+@media (prefers-reduced-motion:reduce){.typing i,.row.flash .b{animation:none}}
+.results{position:absolute;inset:0;overflow:auto;display:none;padding:0 12px 12px;
+  background:var(--panel);-webkit-user-select:text;user-select:text}
+.results.open{display:block}
+.rhead{position:sticky;top:0;z-index:1;display:flex;justify-content:space-between;gap:8px;padding:10px 4px 8px;font-size:12px;color:var(--chip);
+  background:linear-gradient(var(--panel) 72%,var(--panel-clear))}
+.rhead a{color:var(--accent-text);cursor:pointer;flex:none}
+.hit{background:var(--surface);border-radius:12px;padding:8px 12px;margin-top:6px;cursor:pointer;box-shadow:0 0 0 .5px var(--card-line)}
+.hit:hover{box-shadow:0 0 0 .5px var(--card-line),0 4px 12px var(--lift-2)}
+.hit .meta{font-size:12px;color:var(--muted)}
+.hit .snip{font-size:13.5px;color:var(--text);margin-top:2px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-wrap;word-break:break-word}
+mark{background:var(--mark);color:inherit;border-radius:3px;padding:0 1px}
+/* 按意思搜：最像的几张照片单独一块。打的字离文字总比离照片近，混在一个列表里照片永远排不上来 */
+.rphotos{background:var(--surface);border-radius:12px;padding:8px 10px 10px;margin-top:6px;box-shadow:0 0 0 .5px var(--card-line)}
+.rphotos .lab{font-size:12px;color:var(--muted);margin:0 2px 6px}
+.strip{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.strip img{display:block;width:100%;aspect-ratio:1/1;object-fit:cover;border-radius:8px;background:var(--img-bg);cursor:pointer}
+.strip img:hover{box-shadow:0 0 0 2px var(--hover-ring)}
+.composer{flex:none;padding:8px 14px 14px}
+.composer .pill{display:flex;align-items:flex-end;gap:4px;min-height:42px;padding:6px 6px 6px 16px;border-radius:21px;
+  background:var(--composer);box-shadow:0 0 0 .5px var(--composer-line),0 6px 18px var(--lift-3)}
+/* 打字的地方：一行 30 高，字多了往上长，最多 5 行（再多在框里滚）；回车发送，⌘ / Ctrl / ⇧ 加回车换行 */
+.composer textarea{flex:1;min-width:0;border:0;outline:0;background:transparent;font:inherit;font-size:14px;line-height:20px;
+  color:var(--field-text);padding:5px 0;margin:0;height:30px;max-height:110px;resize:none;overflow-y:auto;-webkit-user-select:text;user-select:text}
+.composer textarea::placeholder{color:var(--placeholder)}
+.send{width:30px;height:30px;border:0;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;cursor:pointer;background:var(--accent);padding:0}
+.send:disabled{background:var(--accent-soft);cursor:default}
+.send svg{width:14px;height:14px}
+.send svg path{stroke:var(--on-accent)}
+/* 网页（html.web，DSH 的「微信 Bot」页）：内容收在中间一栏，像 DSH 自己的对话；
+   两边都是气泡（小bot 的话也包起来），左边小bot、右边你，靠说话人那一角收小一点 */
+html.web{--accent-soft:color-mix(in srgb,var(--accent) 38%,transparent);--tint:color-mix(in srgb,var(--accent) 12%,transparent);
+  --mark:color-mix(in srgb,var(--accent) 22%,transparent);--focus:color-mix(in srgb,var(--accent) 18%,transparent);
+  --ring:color-mix(in srgb,var(--accent) 30%,transparent);--ring-clear:transparent;--hover-ring:color-mix(in srgb,var(--accent) 45%,transparent);
+  --panel-clear:transparent;--bar:transparent;--lift:transparent;--lift-2:rgba(0,0,0,.06);--lift-3:rgba(0,0,0,.05);--shade:rgba(0,0,0,.72)}
+html.web .bar,html.web .composer,html.web .banner{width:100%;max-width:800px;margin-left:auto;margin-right:auto}
+html.web .board{width:calc(100% - 32px);max-width:768px;margin-left:auto;margin-right:auto}
+html.web .bar{background:transparent;-webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:none;padding:12px 16px 8px}
+html.web .wx{padding-left:max(16px,calc((100% - 768px)/2));padding-right:max(16px,calc((100% - 768px)/2))}
+html.web .results,html.web .tasks{padding-left:max(16px,calc((100% - 768px)/2));padding-right:max(16px,calc((100% - 768px)/2))}
+/* 搜索框在外面（DSH 的「微信 Bot」页把它放进自己的标题栏，CAPS.hostSearch）：页面上那一行收起来，结果照样在这里 */
+html.hostsearch .bar{display:none}
+html.nosemantic .seg{display:none}
+html.hostsearch .wx{padding-top:14px}
+html.web .composer{padding:14px 16px 26px}
+html.web .b{box-shadow:none;font-size:15px;line-height:1.65}
+html.web .line .b{max-width:72%}
+html.web .b.bot:not(.photo),html.web .b.me:not(.photo){padding:9px 14px}
+html.web .b.bot{border-radius:18px;border-bottom-left-radius:6px}
+html.web .b.me{border-radius:18px;border-bottom-right-radius:6px}
+html.web .b.file,html.web .b.photo,html.web .hit,html.web .rphotos{box-shadow:0 0 0 .5px var(--card-line)}
+html.web .row.turn{margin-top:16px}
+html.web .chip{box-shadow:none;background:transparent;color:var(--faint)}
+/* 手机（clawbotCaps.phone）：桌宠点聊天记录按钮，聊天记录从按钮里长成一部手机。
+   屏幕和边框是应用画的，页面透明；顶上一条状态栏（左边下一个提醒，信号是微信、Wi-Fi 是 DSH、电池是额度），
+   聊天那一列的右边和桌宠的草稿对齐（草稿是桌宠自己那个绿气泡，不在页面里），底上是搜索：搜到的在原处标出来 */
+html.phone{--ph-l:10px;--ph-r:10px;--ph-b:200px;--ph-dr:10px;--ph-db:150px;--ph-chip:0px}
+html.phone,html.phone body{background:transparent;overflow:hidden}
+html.phone body{display:block;position:relative}
+html.phone .bar,html.phone .composer,html.phone .drop,html.phone #board,html.phone .results,html.phone .tasks{display:none!important}
+html.phone .main{position:absolute;left:calc(var(--ph-l) - 6px);right:calc(var(--ph-r) - 6px);top:0;bottom:var(--ph-b);display:block}
+html.phone.ph-searching .main{bottom:calc(var(--ph-db) + 48px + var(--ph-chip))}
+html.phone .wx{position:absolute;inset:0;padding:50px 6px 4px;overflow-y:auto;scrollbar-width:none;
+  -webkit-mask-image:linear-gradient(to bottom,transparent 0,transparent 24px,#000 50px);mask-image:linear-gradient(to bottom,transparent 0,transparent 24px,#000 50px)}
+html.phone .wx::-webkit-scrollbar{display:none}
+html.phone .banner{position:absolute;left:6px;right:6px;top:50px;z-index:3;margin:0}
+html.phone .row.cur .b{box-shadow:0 0 0 2px var(--hover-ring),0 2px 6px var(--lift)}
+/* 手机里的气泡和桌宠头顶那一摞一模一样大（应用里的气泡：字 14、行距 19.5、字最宽 212、一行的气泡高 36、
+   来源那行小字占 15、照片 140 的方块、三个点 50×36）：换成手机时对话气泡飞进手机，落在一模一样的气泡上（换成手机时
+   对话的位置不跳，转换得丝滑）。照头顶折行的那些条宽度由 phFit 照头顶那边的；更早的网页自己排（折了行就撑满） */
+html.phone .b,html.phone .line .b{max-width:238px;min-height:36px;padding:7px 14px 6.75px 12px;line-height:19.5px}
+html.phone.ph-autospace .b{text-autospace:normal}
+/* 应用量好了这台 TextKit 怎么排（CAPS.punct）：中文挨着英文数字空多少由 phText 照着补，不用 WebKit 自己的 autospace；
+   应用给了在哪折行的（最近的那些条，.b.tk）只在那些地方折（.lb 前面换行，是画出来的，复制出来没有这个换行），宽度也照头顶那边的。
+   更早的那些网页自己排，也不空（几千条都拆开来排、都让 WebKit 空那一点太慢，手机一打开就重画） */
+html.phone.ph-tk .b{text-autospace:no-autospace}
+html.phone .b.tk{white-space:pre}
+html.phone .b .lb::before{content:'\A';white-space:pre}
+/* 末尾是换行：TextKit 在下面还排一行空的，这里放一个不占宽的字撑出这一行（::before 里的，复制、搜索都没有它） */
+html.phone .b .pe::before{content:'\200B'}
+/* 底下的小字（微信、提醒…）选不上：拖着选好几条拷出来时，不在每条后面多一行「微信」 */
+html.phone .b .src{line-height:14px;margin:-.5px 0 1.25px;-webkit-user-select:none;user-select:none}
+/* 文件照窗口那样是一张卡片（名字、大小、类型；能下载的点了下载），大小、类型那两样选不上 */
+html.phone .b.file{min-height:0;padding:8px 12px;line-height:1.5}
+html.phone .b.file .size,html.phone .b.file .ic{-webkit-user-select:none;user-select:none}
+/* 最近那些条的文件照头顶那张卡片排（.fk：文件显示得和里面一模一样）：整张多宽照头顶的（写在 style 里），
+   名字只在应用给的地方折行，一段一段摆在头顶画的地方（.sg，phPlaced），大小那行不折 */
+html.phone .b.file.fk>div:first-child{min-width:0}
+html.phone .b.file.fk .name{white-space:pre;word-break:normal}
+html.phone .b.file.fk .sg{display:inline-block}
+html.phone .b.file.fk .size{white-space:nowrap}
+html.phone .b mark{padding:0}
+html.phone .b.photo{padding:0;min-height:0}
+html.phone .pic,html.phone .photo-img{width:140px;height:140px}
+/* 照片还没有图（在取、取不到、小bot 那边没有）：和头顶一样，底色中间一个小图标（应用画好给的，CAPS.photoIcon）；图到了是白底 */
+html.phone.ph-icon .photo-img,html.phone.ph-icon .pic{background:var(--img-bg) var(--ph-icon) center/var(--ph-icon-size) no-repeat}
+html.phone.ph-icon .photo-img::after{display:none}
+html.phone.ph-icon .pic.ld{background:#fff}
+html.phone .b.photo .src{height:22px;margin:0;padding:4px 10px 0;line-height:13px;max-width:140px}
+html.phone .b.tp{display:flex;align-items:center;width:50px;height:36px;min-height:0;padding:0 0 0 12px}
+html.phone .b.tp .typing{padding:0;gap:4px}
+/* 飞着的那几条：手机里同一条先藏着（应用的照片盖在上面），落地再露出来 */
+html.phone .row.ph-held{visibility:hidden}
+#ph-sbar,#ph-tip,#ph-latest,#ph-chip,#ph-search{display:none}
+/* 状态栏：样子照手机，意思换成小bot 的。边框长出来（framed）以后才出来 */
+html.phone #ph-sbar{position:absolute;left:0;right:0;top:0;height:46px;z-index:5;display:flex;align-items:center;padding:3px 24px 0 30px;
+  font-size:15px;font-weight:600;color:#111;opacity:0;transition:opacity .22s;pointer-events:none;font-feature-settings:"tnum";white-space:nowrap}
+html.phone.ph-framed #ph-sbar{opacity:1;pointer-events:auto}
+.ph-it{display:flex;align-items:center;gap:4px;cursor:pointer;border-radius:8px;padding:2px 3px;margin:-2px -3px;min-width:0}
+.ph-it:hover{background:rgba(0,0,0,.05)}
+.ph-it.open{background:rgba(0,0,0,.07)}
+.ph-lead{min-width:0;flex:0 1 auto;overflow:hidden}
+.ph-icons{margin-left:auto;display:flex;gap:7px;align-items:center;flex:none;padding-left:8px}
+#ph-sbar svg{height:12px;fill:#111;display:block;flex:none}
+#ph-sbar .ph-bell{width:12px;height:12px;fill:none;stroke:#111;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.ph-next{display:flex;align-items:center;gap:4px;min-width:0}
+.ph-what{font-size:13px;font-weight:500;color:#3b3330;margin-left:1px;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.ph-busy{display:none;align-items:center;gap:5px;height:24px;padding:0 10px;border-radius:12px;background:var(--accent);color:#fff;font-size:13px;font-weight:600}
+.ph-busy u{text-decoration:none;display:inline-flex;gap:2px}
+.ph-busy u i{width:3.5px;height:3.5px;border-radius:50%;background:#fff;animation:ph-bob 1s infinite}
+.ph-busy u i:nth-child(2){animation-delay:.15s}.ph-busy u i:nth-child(3){animation-delay:.3s}
+@keyframes ph-bob{0%,60%,100%{transform:none;opacity:.55}30%{transform:translateY(-2.5px);opacity:1}}
+.ph-off{display:none;align-items:center;gap:5px;color:var(--muted);font-size:14px}
+.ph-off i{width:7px;height:7px;border-radius:50%;background:#b9aea9}
+html.ph-think .ph-next,html.ph-down .ph-next,html.ph-none .ph-next{display:none}
+html.ph-think .ph-busy{display:flex}
+html.ph-down .ph-off{display:flex}
+html.ph-none .ph-lead{visibility:hidden}
+.ph-sig,.ph-wifi{transition:opacity .2s}
+.ph-sig.dim,.ph-wifi.dim{opacity:.22}
+.ph-sig.vague,.ph-wifi.vague{opacity:.45}
+.ph-wifi .slash{display:none}
+.ph-wifi.cut .slash{display:block}
+.ph-bat.gone{display:none}
+/* 电池：数字在黑的那一截里是白的、在空的那一截里是黑的（两份叠着各裁一半；SVG 的裁剪在 WebKit 里对字不起作用，用 HTML 画） */
+.ph-bat{gap:1px}
+.ph-cell{position:relative;display:block;width:26px;height:13px;border-radius:4px;background:rgba(0,0,0,.2);overflow:hidden;--lv:0%}
+.ph-lv{position:absolute;left:0;top:0;bottom:0;width:var(--lv);background:#111}
+.ph-bat.red .ph-lv{background:#ff3b30}
+.ph-cell b{position:absolute;inset:0;font-size:9.5px;font-weight:700;line-height:13px;text-align:center;letter-spacing:-.2px}
+.ph-n1{color:#fff;-webkit-clip-path:inset(0 calc(100% - var(--lv)) 0 0);clip-path:inset(0 calc(100% - var(--lv)) 0 0)}
+.ph-n2{color:#111;-webkit-clip-path:inset(0 0 0 var(--lv));clip-path:inset(0 0 0 var(--lv))}
+.ph-nub{display:block;width:2px;height:5px;border-radius:1px;background:rgba(0,0,0,.32)}
+#ph-when{position:absolute;left:50%;top:50%;transform:translate(-50%,-38%);font-size:13px;font-weight:600;color:#6d5f58;white-space:nowrap;
+  opacity:0;transition:opacity .2s;pointer-events:none}
+html.ph-up #ph-when.has{opacity:1}
+html.ph-up .ph-what{display:none}   /* 中间写着日期时，左边只留提醒的时间，免得挤在一起 */
+html.ph-up.ph-dated .ph-lead{visibility:hidden}   /* 窄的时候连钟点也放不下：往上翻着时提醒先让开（phFitWhen） */
+/* 点状态栏上的东西：从那个图标那里往下长出一个胶囊，说一句（3 秒后自己收起） */
+html.phone #ph-tip{display:flex;position:absolute;z-index:8;color:#1d1d1f;font-feature-settings:"tnum";opacity:0;pointer-events:none;cursor:pointer;
+  height:30px;align-items:center;gap:6px;padding:0 12px;border-radius:15px;background:var(--tint-pill,#fff);white-space:nowrap;font-size:13px;
+  box-shadow:0 0 0 .5px rgba(0,0,0,.07),0 6px 16px rgba(60,30,15,.12);transform:translateY(-10px) scale(.72,.35);transform-origin:var(--ox,right) top;
+  transition:opacity .16s ease,transform .26s cubic-bezier(.2,.9,.3,1.15)}
+html.phone #ph-tip.on{opacity:1;pointer-events:auto;transform:none}
+#ph-tip.from-right{flex-direction:row-reverse}
+#ph-tip .ic{flex:none;display:grid;place-items:center;width:16px;height:16px}
+#ph-tip .ic svg{display:block;width:15px;height:15px}
+#ph-tip .tx{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#ph-tip .t{font-weight:600}
+#ph-tip .d{color:#8a817c;font-size:12.5px;margin-left:4px}
+#ph-tip .d::before{content:'·';color:#b3a9a4;margin-right:4px}
+#ph-tip .t-acc{color:var(--accent)}#ph-tip .t-gray{color:#8a817c}#ph-tip .t-wx{color:#07b35a}#ph-tip .t-net{color:#3a74e0}
+#ph-tip .t-bat{color:#2fb350}#ph-tip .t-low{color:#ff3b30}
+/* 往上翻时：右下角「↓ 最新」 */
+html.phone #ph-latest{display:block;position:absolute;right:var(--ph-r);bottom:calc(var(--ph-b) + 8px);z-index:4;border:0;border-radius:13px;height:26px;padding:0 10px;
+  background:rgba(255,255,255,.95);color:var(--chip);font:inherit;font-size:12.5px;cursor:pointer;opacity:0;pointer-events:none;transition:opacity .18s;
+  box-shadow:0 0 0 .5px rgba(0,0,0,.1),0 3px 10px rgba(60,30,15,.12)}
+html.phone.ph-searching #ph-latest{bottom:calc(var(--ph-db) + 56px + var(--ph-chip))}
+html.phone.ph-up #ph-latest{opacity:1;pointer-events:auto}
+/* 搜索：在草稿的地方（草稿先收起来），草稿里有字就缩成上面那一小条，点它回去接着说 */
+html.phone #ph-search{display:flex;position:absolute;right:var(--ph-dr);bottom:calc(var(--ph-db) - 2px);width:min(262px,calc(100% - var(--ph-dr) - 14px));height:40px;
+  border-radius:20px;background:#fff;border:.5px solid rgba(0,0,0,.14);box-shadow:0 4px 16px rgba(60,30,15,.13);align-items:center;gap:2px;padding:0 6px 0 12px;
+  z-index:4;opacity:0;transform:scale(.9);transform-origin:right center;pointer-events:none;transition:opacity .18s,transform .18s}
+html.phone.ph-searching #ph-search{opacity:1;transform:none;pointer-events:auto}
+#ph-search>svg{width:16px;height:16px;flex:none;margin-right:6px;fill:none;stroke:var(--muted);stroke-width:2;stroke-linecap:round}
+#ph-q{flex:1;min-width:0;border:0;outline:0;font:inherit;font-size:14px;background:transparent;color:var(--field-text);-webkit-user-select:text;user-select:text}
+#ph-q::placeholder{color:var(--placeholder)}
+#ph-count{font-size:12px;color:var(--muted);min-width:34px;text-align:right;margin-right:2px;white-space:nowrap}
+#ph-search button{border:0;background:none;width:26px;height:26px;border-radius:13px;color:var(--text);cursor:pointer;display:grid;place-items:center;padding:0;flex:none}
+#ph-search button:hover{background:rgba(0,0,0,.06)}
+#ph-search button svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+html.phone #ph-chip{display:none;position:absolute;right:var(--ph-dr);bottom:calc(var(--ph-db) + 46px);max-width:236px;height:26px;border-radius:13px;background:#f1fbe9;
+  border:1px solid #95ec69;color:#3d6b2a;font-size:12.5px;align-items:center;gap:5px;padding:0 10px;z-index:4;cursor:pointer;box-shadow:0 2px 8px rgba(60,120,30,.12)}
+html.phone.ph-searching.ph-hasdraft #ph-chip{display:flex}
+#ph-chip span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#ph-chip svg{width:13px;height:13px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+@media (prefers-reduced-motion:reduce){html.phone #ph-tip,html.phone #ph-search{transition:opacity .12s}.ph-busy u i{animation:none}}
+/* 按意思搜（手机里也能按意思找，显示照旧窗口那样，照片和文字都找得到）。小bot 配了嵌入接口才有（html.nosemantic 时没有）：
+   搜索框拉到和聊天一样宽，放放大镜的地方换成「按字 / 按意思」；按意思时没有计数和上下跳，回车才搜，
+   结果盖在聊天上面（#ph-res）：最上面最像的照片一块，下面意思最接近的几条，点一条就收起、跳过去；点回搜索框再打开 */
+html.phone:not(.nosemantic) #ph-search{left:var(--ph-l);width:auto}
+html.phone:not(.nosemantic) #ph-search>svg{display:none}
+.ph-seg{display:none}
+html.phone:not(.nosemantic) .ph-seg{display:flex;flex:none;padding:2px;margin-right:6px;border-radius:13px;background:rgba(0,0,0,.05)}
+#ph-search .ph-seg button{width:auto;height:22px;padding:0 8px;border-radius:11px;font:inherit;font-size:12px;line-height:22px;color:var(--chip);display:block}
+#ph-search .ph-seg button.on{background:var(--accent);color:var(--on-accent)}
+/* 窄的手机（屏幕不到 360 宽，笔记本上常见）：省掉「按」字、收紧一点，输入框还放得下五六个字、按意思时的提示放得全 */
+@media (max-width:359.98px){
+  html.phone:not(.nosemantic) #ph-search{padding-left:7px}
+  html.phone:not(.nosemantic) .ph-seg{margin-right:4px}
+  #ph-search .ph-seg button{padding:0 6px}
+  #ph-search .ph-seg .by{display:none}
+  html.phone:not(.nosemantic) #ph-search>button{width:24px}
+}
+html.phone.ph-sem #ph-count,html.phone.ph-sem #ph-up,html.phone.ph-sem #ph-down{display:none}
+#ph-res{display:none}
+html.phone #ph-res{display:block;position:absolute;left:var(--ph-l);right:var(--ph-r);top:50px;bottom:calc(var(--ph-db) + 46px + var(--ph-chip));z-index:4;
+  overflow-y:auto;scrollbar-width:none;padding:0 10px 10px;border-radius:16px;background:var(--panel);box-shadow:0 0 0 .5px rgba(0,0,0,.08),0 8px 24px rgba(60,30,15,.14);
+  -webkit-user-select:text;user-select:text;opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .18s,transform .18s}
+html.phone #ph-res::-webkit-scrollbar{display:none}
+html.phone.ph-resopen #ph-res{opacity:1;transform:none;pointer-events:auto}
+html.phone.ph-resopen #ph-latest{opacity:0;pointer-events:none}
+html.phone.ph-resopen .wx{visibility:hidden}   /* 后面的聊天先藏起来（不然状态栏和结果之间露出半截气泡）；收起结果就回来，滚到哪还在哪 */
+@media (prefers-reduced-motion:reduce){html.phone #ph-res{transition:opacity .12s}}
+</style>
+</head>
+<body>
+<div class="bar">
+  <div class="q"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="5" cy="5" r="3.8"/><path d="M8 8l3 3" stroke-linecap="round"/></svg><input id="q" placeholder="搜索聊天记录（⌘F）" autocomplete="off" spellcheck="false"></div>
+  <div class="seg"><button id="mk" class="on" title="找含有这些字的消息">按字</button><button id="ms" title="找意思相近的消息，按回车开始">按意思</button></div>
+</div>
+<div class="main">
+  <div class="board" id="board" aria-label="公告板"></div>
+  <div class="banner" id="banner" role="status"></div>
+  <div class="wx" id="wx"></div>
+  <div class="results" id="results"></div>
+  <div class="tasks" id="tasks" aria-label="任务历史"></div>
+  <div class="lightbox" id="lightbox"><img id="lbimg" alt="图片"></div>
+</div>
+<div class="composer">
+  <div class="quoting" id="quoting"><span class="qt" id="qt"></span><button class="x" id="unquote" title="不引用了（Esc）" aria-label="不引用了">×</button></div>
+  <div class="tray" id="tray"></div>
+  <div class="pill"><button id="attach" class="attach" title="添加图片或文件（也可以粘贴、拖进来）" aria-label="添加图片或文件"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg></button><button id="shot" class="attach" title="截屏：框一块屏幕，放进要发的消息里" aria-label="截屏"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="4" cy="4.5" r="2.1"/><circle cx="4" cy="11.5" r="2.1"/><path d="M5.8 5.7L14 11.6M5.8 10.3L14 4.4"/></svg></button><textarea id="in" rows="1" placeholder="说点什么…" autocomplete="off"></textarea><button id="send" class="send" title="发送" disabled><svg viewBox="0 0 14 14" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 12V2M2.5 6.5L7 2l4.5 4.5"/></svg></button></div>
+  <input type="file" id="files" multiple hidden>
+</div>
+<div class="drop" id="drop"><span>松手就加到要发的消息里</span></div>
+<div id="ph-sbar">
+  <span class="ph-it ph-lead" data-tip="lead">
+    <span class="ph-next"><svg class="ph-bell" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2.2 2.2 0 0 0 4 0"/></svg><span id="ph-nt"></span><span class="ph-what" id="ph-what"></span></span>
+    <span class="ph-busy">在想<u><i></i><i></i><i></i></u></span>
+    <span class="ph-off"><i></i>离线</span>
+  </span>
+  <span id="ph-when"></span>
+  <span class="ph-icons">
+    <span class="ph-it ph-sig" data-tip="wechat"><svg viewBox="0 0 18 12"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1"/><rect x="15" y="0" width="3" height="12" rx="1"/></svg></span>
+    <span class="ph-it ph-wifi" data-tip="dsh"><svg viewBox="0 0 16 12"><path d="M8 11.5 5.6 9a3.4 3.4 0 0 1 4.8 0zM3.4 6.8a6.5 6.5 0 0 1 9.2 0l-1.5 1.5a4.4 4.4 0 0 0-6.2 0zM1 4.4a9.9 9.9 0 0 1 14 0l-1.5 1.5a7.8 7.8 0 0 0-11 0z"/><path class="slash" d="M2.2 .8 14 11.6" stroke="#111" stroke-width="1.6" stroke-linecap="round"/></svg></span>
+    <span class="ph-it ph-bat gone" data-tip="quota"><span class="ph-cell"><span class="ph-lv"></span><b class="ph-n1 ph-bn"></b><b class="ph-n2 ph-bn"></b></span><i class="ph-nub"></i></span>
+  </span>
+</div>
+<div id="ph-tip"></div>
+<button id="ph-latest">↓ 最新</button>
+<div id="ph-chip" title="回到草稿，接着说"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg><span></span></div>
+<div id="ph-search">
+  <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 20.5 20.5"/></svg>
+  <div class="ph-seg"><button id="ph-mk" class="on" title="按字：找含有这些字的消息，在原处一条一条跳"><span class="by">按</span>字</button><button id="ph-ms" title="按意思：找意思相近的消息和照片，按回车开始"><span class="by">按</span>意思</button></div>
+  <input id="ph-q" placeholder="搜聊天记录" autocomplete="off" spellcheck="false">
+  <span id="ph-count"></span>
+  <button id="ph-up" title="更早的一条"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+  <button id="ph-down" title="更新的一条"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+  <button id="ph-x" title="不搜了，停在这里"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7 7 17"/></svg></button>
+</div>
+<div id="ph-res" aria-label="按意思搜到的"></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const wx = $('wx'), inp = $('in'), qin = $('q'), results = $('results');
+// 桌宠应用和这一页约好的名字（应用里写死了，要改得两边一起改）：Mac 上的消息通道（WKWebView 的 messageHandlers），
+// 照片地址的 scheme（Mac）和截下的主机名（Windows 的 WebView2）
+const PET_APP = { handler: 'dimoo', scheme: 'dimoo-media', host: 'dimoo-media.invalid' };
+// 页面和应用之间的名字都是 window.clawbot…（Caps、Render 这些）。2.0 以前的桌宠应用用旧前缀，它们自带一份这页，
+// 这份要能原样换进去：应用先放好的旧名字搬到新名字上，之后两个名字指同一样东西
+const HOST_PREFIX = 'clawbot', OLD_HOST_PREFIX = 'dimoo';
+for (const name of ['Caps', 'BotName', 'MediaURL', 'Semantic', 'Bridge', 'Render', 'Banner', 'Focus', 'SearchResults', 'SetSemantic',
+  'SearchHost', 'Attach', 'InsertText', 'Board', 'BoardResult', 'RestoreDraft', 'PhoneLayout', 'PhoneFramed', 'PhoneClosing',
+  'PhoneStatus', 'PhoneSearch', 'PhoneEscape', 'PhoneCloseBig', 'PhoneSemantic', 'PhoneHold', 'PhoneRects']) {
+  const now = HOST_PREFIX + name, old = OLD_HOST_PREFIX + name;
+  if (Object.prototype.hasOwnProperty.call(window, old) && window[now] === undefined) window[now] = window[old];
+  try { Object.defineProperty(window, old, { configurable: true, get: () => window[now], set: v => { window[now] = v; } }); }
+  catch { /* 改不了的旧名字：照旧 */ }
+}
+// 和应用说话：Mac 是 WKWebView 的 messageHandlers；Windows 是 WebView2 的 chrome.webview（应用收到的是 JSON）；
+// 网页（DSH 的「微信 Bot」页）是接头脚本先放好的 window.clawbotBridge
+const bridge = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[PET_APP.handler])
+  || (window.chrome && window.chrome.webview ? { postMessage: m => window.chrome.webview.postMessage(m) } : null)
+  || window.clawbotBridge || null;
+// 应用那边能做什么：quote 引用一条、files 发图片和文件（页面自己拿着文件：「+」、粘贴、拖进来）、download 点文件下载、
+// hostSearch 搜索框由应用画在页面外面（这时页面不画自己那一行，外面的框用 window.clawbotSearchHost 开搜）、
+// shot 截屏按钮、paste 粘贴的图和文件交给应用（这两样是桌宠的：文件在应用那边，截好、贴好以后用 clawbotAttach 放进来）、
+// menu 右键交给应用弹菜单（桌宠的手机：和头顶对话框一样右键引用、复制、打开，这时消息旁边不画「引用」按钮）。
+// 应用在页面载入前放好 window.clawbotCaps（桌宠：引用、截屏、粘贴；网页：引用、文件、下载）；没放的就不显示对应的按钮。
+// 直接在浏览器里打开（没有应用）：三样都开着，看排版
+const CAPS = window.clawbotCaps || (bridge ? {} : { quote: true, files: true, download: true });
+// 只画公告板（单击桌宠时对话气泡最上面那一块）：样子在 CSS 的 html.boardonly 里
+if (CAPS.boardOnly) document.documentElement.classList.add('boardonly');
+// 手机（桌宠点聊天记录按钮长出来的那部手机）：样子在 CSS 的 html.phone 里，做法在下面「手机」那一节
+if (CAPS.phone) document.documentElement.classList.add('phone');
+// 停在最底下时，聊天这一块变了大小（后到的公告板、提示条把它往下挤，窗口变矮、变窄），最后一条照样贴着输入框。
+// 「刚才在不在最底下」按上回量的大小算：重画、输入框变高变矮、上回变了大小以后各量一次（wxMeasure）。
+// 不靠滚动事件：它可能先到，那时量到的已经是变了以后的样子。手机有自己的滚法，不管
+let wxS = 0, wxH = 0, wxW = 0;
+function wxMeasure() { wxS = wx.scrollHeight; wxH = wx.clientHeight; wxW = wx.clientWidth; }
+if (!CAPS.phone && typeof ResizeObserver === 'function') {
+  new ResizeObserver(() => {
+    if (wx.clientWidth === wxW && wx.clientHeight === wxH) return;
+    if (wxS - wx.scrollTop - wxH < 40) wx.scrollTop = wx.scrollHeight;
+    wxMeasure();
+  }).observe(wx);
+}
+// 手机里还没有图的照片：中间画应用给的那个小图标（和头顶的一样，CAPS.photoIcon；样子在 CSS 的 html.phone.ph-icon）
+if (CAPS.phone && CAPS.photoIcon && CAPS.photoIconSize) {
+  const st = document.documentElement.style;
+  st.setProperty('--ph-icon', `url("${CAPS.photoIcon}")`);
+  st.setProperty('--ph-icon-size', `${CAPS.photoIconSize[0]}px ${CAPS.photoIconSize[1]}px`);
+  document.documentElement.classList.add('ph-icon');
+}
+// 手机里的字照桌宠那边（Mac 的 TextKit）排：标点占多宽、中文挨着英文数字空多少，应用量好了放在 CAPS.punct（phText 照着排，
+// 不用 WebKit 自己的 autospace）。各版本 macOS 不一样，应用量过才告诉页面；没给表、只说了「中文和英文之间空一点」的用 WebKit 自己的
+if (CAPS.phone && CAPS.punct && CAPS.punct.as) document.documentElement.classList.add('ph-tk');
+else if (CAPS.phone && CAPS.autospace) document.documentElement.classList.add('ph-autospace');
+// 照片的地址：Mac 由应用的 scheme 接住；Windows（WebView2）由应用截下发往那个主机名的请求（都见 PET_APP）；
+// 网页由接头给出（window.clawbotMediaURL）
+const MEDIA = window.chrome && window.chrome.webview ? `https://${PET_APP.host}/` : `${PET_APP.scheme}://`;
+const mediaURL = typeof window.clawbotMediaURL === 'function' ? window.clawbotMediaURL : (size, id) => `${MEDIA}${size}/${id}`;
+// 小bot 叫什么（应用和网页的接头按设置给；没给就叫小bot）
+const BOT = window.clawbotBotName || '小bot';
+document.title = BOT;
+$('in').placeholder = `和 ${BOT} 说点什么…`;
+// 搜索的快捷键怎么写：Mac 写 ⌘F，别的写 Ctrl+F（两种按键下面都认）
+const FIND = /Mac/.test(navigator.platform) ? '⌘F' : 'Ctrl+F';
+qin.placeholder = `搜索聊天记录（${FIND}）`;
+const NOTE = '<div class="note">演示数据 · 还没接小bot</div>';
+const WEEK = '日一二三四五六', pad = n => String(n).padStart(2, '0');
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+let NOW = Date.now();
+// 连着小bot 时（应用那边告诉的）：还有没有更早的、是不是正在载入
+let HUB = false, HAS_MORE = false, LOADING = false, ASKED_OLDER = false;
+// 网页那边说的：聊天记录取到了，一条都没有（就写一句怎么开始）；微信还没绑、或者登录过期时，网页给的那一步换掉这句
+let EMPTY = false, EMPTY_TEXT = '';
+const EMPTY_NOTE = '<div class="note empty">还没有聊天，在这里打字，或者从微信发一条</div>';
+let FLASH = { id: null, until: 0 };
+
+function wxTime(ts) {
+  const d = new Date(ts), n = new Date(NOW);
+  const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+  const day0 = x => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((day0(n) - day0(d)) / 864e5);
+  if (days === 0) return hm;
+  if (days === 1) return '昨天 ' + hm;
+  if (days < 7) return '星期' + WEEK[d.getDay()] + ' ' + hm;
+  if (d.getFullYear() !== n.getFullYear()) return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+}
+
+/** 文件的扩展名（图标上那几个字母）：pdf → PDF；没有就写「文件」 */
+function extOf(name) {
+  const m = /\.([A-Za-z0-9]{1,5})$/.exec(String(name || ''));
+  return m ? m[1].toUpperCase().slice(0, 4) : '文件';
+}
+
+const ORIGIN = { schedule: '提醒', notify: '通知', backlog: '补发', task: '任务', discover: '推荐' };
+const DEVICE = { mac: 'Mac', windows: 'Windows', web: '网页' };
+/** 一条从哪来：电脑上说的写「电脑 · Mac」，小bot 主动发的写「提醒」「通知」…；微信上的来回是大多数，不写 */
+function whereOf(m) {
+  if (m.ch === 'desktop') return '电脑' + (m.dev ? ' · ' + (DEVICE[m.dev] || m.dev) : '');
+  return ORIGIN[m.origin] || '';
+}
+/** 搜索结果里每条都写：微信 / 电脑 · Mac / 提醒 */
+function sourceOf(m) { return whereOf(m) || '微信'; }
+
+/** 文件：一张卡片（名字、大小和从哪来、类型）；应用那边能下载、小bot 那边有这个文件（media）就点了下载。
+ *  应用那边能打开（open，桌宠）：点了让应用去取来开（小bot 那边没有的也让应用说一声）。
+ *  手机里最近那些条照头顶那张排（PH_FK：名字在哪折行、每段字从哪画起、整张多宽，大小那行截短了的），和桌宠头顶那张一模一样 */
+function fileHTML(m, who, where) {
+  const f = m.file || {}, name = f.name || '文件';
+  const dl = CAPS.download && m.media, op = !dl && CAPS.open && m.id > 0;
+  const fk = CAPS.phone && PH_PUNCT ? PH_FK[m.id] : null;
+  const cls = (dl || (op && m.media) ? ' dl' : '') + (fk ? ' fk' : '');
+  const at = (dl ? ` data-dl="${m.id}" title="下载 ${esc(name)}"` : '')
+    + (op ? ` data-file="${m.id}" title="${m.media ? '打开 ' + esc(name) : '这个文件没留下来'}"` : '')
+    + (fk ? ` style="width:${fk.cw}px"` : '');
+  const nm = fk ? (fk.x ? phPlaced(fk) : phText(fk.t, fk)) : esc(name), size = fk && fk.d != null ? fk.d : [f.size, where].filter(Boolean).join(' · ');
+  return `<div class="b ${who} file${cls}"${at}><div><div class="name">${nm}</div><div class="size">${esc(size)}</div></div><div class="ic">${esc(extOf(f.name))}</div></div>`;
+}
+
+/** 一条消息。turn：换了说话的人（或者前面刚有个时间），离上一条远一点 */
+function msgHTML(m, turn) {
+  const me = m.from === 'me', who = me ? 'me' : 'bot';
+  const where = whereOf(m);
+  const src = t => t ? `<span class="src">${esc(t)}</span>` : '';
+  let body;
+  if (CAPS.phone) body = phBody(m, who);
+  else if (m.kind === 'photo') {
+    const name = m.file && m.file.name;
+    // 小bot 那边有这张图（media）就显示缩略图，取不到再换回占位的那张
+    const pic = m.media ? `<img class="pic" src="${mediaURL('thumb', m.id)}" data-id="${m.id}" alt="图片" loading="lazy">` : '<div class="photo-img"></div>';
+    body = `<div class="b ${who} photo">${pic}${src([name, where].filter(Boolean).join(' · '))}</div>`;
+  } else if (m.kind === 'voice') {
+    body = `<div class="b ${who}">${esc(m.text || '（没有转写）')}${src(['语音 ' + (m.dur || 1) + '″', where].filter(Boolean).join(' · '))}</div>`;
+  } else if (m.kind === 'file') {
+    body = fileHTML(m, who, where);
+  } else {
+    body = `<div class="b ${who}">${esc(m.text)}${src(where)}</div>`;
+  }
+  const acts = CAPS.quote && !CAPS.menu && m.id > 0 ? `<div class="acts"><button class="act" data-quote="${m.id}" title="引用这一条">引用</button></div>` : '';
+  let html = `<div class="line">${body}${acts}</div>`;
+  if (m.quote) {
+    const q = m.quoteId != null ? BY_ID.get(m.quoteId) : null;
+    const who2 = q ? (q.from === 'me' ? '我' : BOT) + '：' : '';
+    html += `<div class="quote${m.quoteId != null ? ' jump' : ''}"${m.quoteId != null ? ` data-qid="${m.quoteId}" title="跳到原来那一条"` : ''}>引用 ${esc(who2)}${esc(m.quote)}</div>`;
+  }
+  const flash = FLASH.id === m.id && Date.now() < FLASH.until ? ' flash' : '';
+  return `<div class="row ${who}${turn ? ' turn' : ''}${flash}" data-id="${m.id}">${html}</div>`;
+}
+
+/** 视口里最上面那一条（和它离视口顶多远）：重画后放回原处，往前插了消息画面也不跳 */
+function anchor() {
+  const top = wx.getBoundingClientRect().top;
+  for (const el of wx.querySelectorAll('.row[data-id]')) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom > top) return { id: el.dataset.id, off: r.top - top };
+  }
+  return null;
+}
+
+/** 最近一次画的消息（引用时按 id 找回原文） */
+let BY_ID = new Map();
+function render(list, typing, scroll) {
+  BY_ID = new Map(list.map(m => [m.id, m]));
+  let html = '', last = 0;
+  if (!HUB) html = NOTE;
+  else if (HAS_MORE) html = `<div class="older">${LOADING ? '正在载入更早的消息…' : '往上翻，载入更早的消息'}</div>`;
+  else if (list.length) html = '<div class="older">以上是全部聊天记录</div>';
+  else if (EMPTY) html = EMPTY_TEXT ? `<div class="note empty">${esc(EMPTY_TEXT)}</div>` : EMPTY_NOTE;
+  let prev = '';
+  for (const m of list) {
+    const chip = m.time - last > 5 * 60e3;
+    if (chip) html += `<div class="chip" data-t="${m.time}">${wxTime(m.time)}</div>`;
+    last = m.time;
+    // Who said it: 'me', else the bot (the plugin may send either value it has used for the bot)
+    const who = m.from === 'me' ? 'me' : 'bot';
+    html += msgHTML(m, chip || who !== prev);
+    prev = who;
+  }
+  if (typing) html += `<div class="row bot${prev !== 'bot' ? ' turn' : ''}"><div class="b bot tp"><span class="typing"><i></i><i></i><i></i></span></div></div>`;
+  const atBottom = wx.scrollHeight - wx.scrollTop - wx.clientHeight < 40;
+  const keep = scroll || atBottom ? null : anchor();
+  wx.innerHTML = html;
+  if (CAPS.phone) { phFit(); phHoldRows(); }
+  if (scroll || atBottom) wx.scrollTop = wx.scrollHeight;
+  else if (keep) {
+    const el = wx.querySelector(`.row[data-id="${keep.id}"]`);
+    if (el) wx.scrollTop += el.getBoundingClientRect().top - wx.getBoundingClientRect().top - keep.off;
+  }
+  wxMeasure();
+  ASKED_OLDER = false;
+  maybeOlder();
+  if (CAPS.phone) phoneRendered();
+}
+
+/** 翻到顶上附近（或者消息还不够一屏）就要更早的一页 */
+function maybeOlder() {
+  if (!HUB || !HAS_MORE || LOADING || ASKED_OLDER || !bridge) return;
+  if (wx.scrollTop < 240 || wx.scrollHeight <= wx.clientHeight) {
+    ASKED_OLDER = true;
+    bridge.postMessage({ type: 'older' });
+  }
+}
+wx.addEventListener('scroll', maybeOlder, { passive: true });
+
+// 应用那边每次有变化就调这个
+window.clawbotRender = p => {
+  NOW = p.now;
+  if (CAPS.phone) { PH_TK = p.tk || {}; PH_FK = p.fk || {}; }
+  HUB = !!p.hub; HAS_MORE = !!p.hasMore; LOADING = !!p.loadingOlder; EMPTY = !!p.empty;
+  EMPTY_TEXT = typeof p.emptyNote === 'string' ? p.emptyNote : '';
+  render(p.messages || [], !!p.typing, !!p.scroll);
+};
+
+/** 一条说明（网页连不上小bot、没发出去…）；空的就收起 */
+window.clawbotBanner = text => {
+  const el = $('banner');
+  el.textContent = text || '';
+  el.classList.toggle('open', !!text);
+};
+
+/** 跳到一条（搜索结果、桌宠的气泡、系统通知点进来的）：先收起盖在上面的搜索结果和任务历史（窗口关了再开它们还在），
+ *  再放到中间，闪一下 */
+window.clawbotFocus = id => {
+  if (CAPS.phone) { phoneFocus(id); return; }
+  closeTasks(); closeResults();
+  const el = wx.querySelector(`.row[data-id="${id}"]`);
+  if (!el) return;
+  el.scrollIntoView({ block: 'center' });
+  FLASH = { id, until: Date.now() + 2200 };
+  el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash');
+};
+
+// ------------------------------------------------------------------ 照片
+// 取不到（文件没了、没连小bot）：换回占位的那张。图片的 error 不冒泡，所以在捕获阶段接
+wx.addEventListener('error', e => {
+  const img = e.target;
+  if (img && img.classList && img.classList.contains('pic')) {
+    const ph = document.createElement('div');
+    ph.className = 'photo-img';
+    img.replaceWith(ph);
+  }
+}, true);
+function openLightbox(id) {
+  const box = $('lightbox'), img = $('lbimg');
+  img.src = mediaURL('full', id);
+  box.dataset.id = id;               // 右键大图（CAPS.menu）：菜单是这一条的
+  box.classList.add('open');
+}
+function closeLightbox() {
+  $('lightbox').classList.remove('open');
+  delete $('lightbox').dataset.id;
+  $('lbimg').removeAttribute('src');
+}
+wx.addEventListener('click', e => {
+  const t = e.target.closest ? e.target : null;
+  if (!t) return;
+  const img = t.closest('img.pic');
+  if (img) { openLightbox(img.dataset.id); return; }
+  const q = t.closest('[data-quote]');
+  if (q) { startQuote(Number(q.dataset.quote)); return; }
+  const back = t.closest('.quote.jump');
+  if (back) { const id = Number(back.dataset.qid); if (CAPS.phone) PH.jumps.delete(id); if (bridge) bridge.postMessage({ type: 'jump', id }); else window.clawbotFocus(id); return; }
+  const dl = t.closest('[data-dl]');
+  if (dl && CAPS.download) { downloadFile(Number(dl.dataset.dl)); return; }
+  // 点了文件（选着字的那一下不算）：应用去取来开
+  const fo = t.closest('[data-file]');
+  if (fo && CAPS.open && bridge && !String(window.getSelection ? getSelection() : '')) { bridge.postMessage({ type: 'openFile', id: Number(fo.dataset.file) }); return; }
+  // 触屏没有「鼠标移上来」：点一下气泡就把它旁边的按钮露出来（选字的时候不算；右键交给应用时没有这些按钮）
+  const row = CAPS.quote && !CAPS.menu ? t.closest('.row[data-id]') : null;
+  const sel = window.getSelection && String(window.getSelection());
+  for (const r of wx.querySelectorAll('.row.act-on')) if (r !== row) r.classList.remove('act-on');
+  if (row && !sel && t.closest('.b')) row.classList.toggle('act-on');
+});
+$('lightbox').addEventListener('click', closeLightbox);
+// 右键（CAPS.menu，桌宠的手机：引用和头顶的对话框一样，用右键）：网页自己的菜单不出来，交给应用弹和头顶一样的菜单。
+//   右键一条消息（气泡、下面那条引用、看大图时的那张；还没回执的那句也算，编号是负的，应用照头顶给「复制」）→ menu{id, sel}，
+//   sel 是在这一条里选着的字（没选着是 null）；别的地方选着字 → menu{sel}（应用只给「复制」）；输入框里照旧是网页自己的菜单（粘贴…）。
+//   Mac 的 WebKit 右键时先把指着的那个词选上、再发 contextmenu：按下右键那一刻选着什么记下来，弹菜单前放回去
+if (CAPS.menu) {
+  // ⌃ 点就是右键：网页自己的菜单没出来，WebKit 松手时还会再发一个 click（触控板轻点时常见），别让它开大图、收大图、开文件、跳转
+  document.addEventListener('click', e => { if (e.ctrlKey) { e.preventDefault(); e.stopPropagation(); } }, true);
+  let before = null;                 // { at, ranges }：按下右键（或 ⌃ 点）那一刻选着的
+  document.addEventListener('mousedown', e => {
+    if (e.button !== 2 && !(e.button === 0 && e.ctrlKey)) return;
+    const s = getSelection();
+    before = { at: Date.now(), ranges: s ? Array.from({ length: s.rangeCount }, (_, i) => s.getRangeAt(i).cloneRange()) : [] };
+  }, true);
+  document.addEventListener('contextmenu', e => {
+    const t = e.target && e.target.closest ? e.target : null;
+    if (t && t.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) { before = null; return; }
+    e.preventDefault();
+    const s = getSelection();
+    if (s && before && Date.now() - before.at < 1500) {
+      s.removeAllRanges();
+      for (const r of before.ranges) s.addRange(r);
+    }
+    before = null;
+    const text = s && !s.isCollapsed ? String(s) : '';
+    const box = t && t.closest('#lightbox.open');
+    const row = !box && t ? t.closest('.row[data-id]') : null;
+    const id = Number(box ? box.dataset.id : row ? row.dataset.id : 0);
+    if (!bridge) return;
+    if (id) {
+      const inside = !!text && !!row && row.contains(s.getRangeAt(0).commonAncestorContainer);
+      bridge.postMessage({ type: 'menu', id, sel: inside ? text : null });
+    } else if (text) bridge.postMessage({ type: 'menu', sel: text });
+  });
+}
+
+// ------------------------------------------------------------------ 搜索
+let MODE = 'keyword', LAST = { q: '', mode: '' }, timer = 0;
+const kindText = m => m.kind === 'photo' ? '[图片]' + (m.file && m.file.name ? ' ' + m.file.name : '')
+  : m.kind === 'file' ? '[文件] ' + (m.file && m.file.name || '')
+  : m.kind === 'voice' ? '[语音] ' + (m.text || '') : (m.text || '');
+const words = q => q.trim().split(/\s+/).filter(Boolean);
+const reEsc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** 一条结果的摘要：按字搜时从第一个命中的字前面一点开始，命中的字标黄 */
+function snippet(m, q, mode) {
+  let text = kindText(m);
+  const ws = mode === 'keyword' ? words(q) : [];
+  const lower = text.toLowerCase();
+  let at = -1;
+  for (const w of ws) { const i = lower.indexOf(w.toLowerCase()); if (i >= 0 && (at < 0 || i < at)) at = i; }
+  if (at < 0 && m.quote && ws.some(w => m.quote.toLowerCase().includes(w.toLowerCase()))) { text = '引用：' + m.quote; at = 0; }
+  if (at > 40) text = '…' + text.slice(at - 30);
+  let html = esc(text);
+  if (ws.length) html = html.replace(new RegExp(ws.map(w => reEsc(esc(w))).join('|'), 'gi'), s => `<mark>${s}</mark>`);
+  return html;
+}
+
+function showResults(html) { closeTasks(); results.innerHTML = html; results.classList.add('open'); results.scrollTop = 0; }
+function closeResults() { results.classList.remove('open'); }
+
+function search(now) {
+  clearTimeout(timer);
+  const q = qin.value.trim();
+  if (!q) { closeResults(); LAST = { q: '', mode: '' }; return; }
+  const go = () => {
+    LAST = { q, mode: MODE };
+    showResults(`<div class="rhead"><span>${MODE === 'semantic' ? '正在按意思找…' : '正在搜…'}</span></div>`);
+    if (bridge) bridge.postMessage({ type: 'search', q, mode: MODE });
+    else demoSearch(q);
+  };
+  if (now) go(); else timer = setTimeout(go, 250);
+}
+
+/** 一次搜索的结果怎么写（窗口和手机里按意思搜共用）；closeId 是「关闭」那个链接的 id */
+function resultsHTML(r, closeId) {
+  const close = `<a id="${closeId}">关闭</a>`;
+  if (!r.ok) {
+    const why = r.status === 409 ? '按意思搜还没设置好（小bot 设置里填嵌入模型、地址和 key 的名字）' : '没搜成：' + esc(r.error || '不知道为什么');
+    return `<div class="rhead"><span>${why}</span>${close}</div>`;
+  }
+  // 按意思搜时服务器另给最像的几张照片（photos）；放在最上面，下面的列表里不再重复
+  const photos = r.mode === 'semantic' ? (r.photos || []).filter(m => m.media) : [];
+  const inStrip = new Set(photos.map(m => m.id));
+  const list = (r.results || []).filter(m => !inStrip.has(m.id));
+  let head;
+  if (r.mode === 'semantic') {
+    head = list.length ? `意思最接近的 ${list.length} 条` : '没找到意思相近的';
+    if (r.indexable && r.indexed < r.indexable) head += ` · 索引还在建（${r.indexed}/${r.indexable}）`;
+  } else {
+    head = !r.total ? `没找到「${esc(r.q)}」` : r.total > list.length ? `找到 ${r.total} 条，下面是最近的 ${list.length} 条` : `找到 ${r.total} 条`;
+  }
+  const items = list.map(m => `<div class="hit" data-id="${m.id}">${m.kind === 'photo' && m.media ? `<img class="pic-s" src="${mediaURL('thumb', m.id)}" alt="">` : ''}<div class="meta">${m.from === 'me' ? '我' : esc(BOT)} · ${wxTime(m.time)} · ${sourceOf(m)}</div><div class="snip">${snippet(m, r.q, r.mode)}</div></div>`).join('');
+  const strip = photos.length ? `<div class="rphotos"><div class="lab">最像的照片</div><div class="strip">${photos.map(m => `<img class="ps" src="${mediaURL('thumb', m.id)}" data-id="${m.id}" alt="" title="${m.from === 'me' ? '我' : esc(BOT)} · ${wxTime(m.time)}">`).join('')}</div></div>` : '';
+  return `<div class="rhead"><span>${head}</span>${close}</div>${strip}${items}`;
+}
+
+// 应用那边搜完调这个：{ q, mode, ok, results, total | photos+indexed+indexable, error }
+window.clawbotSearchResults = r => {
+  if (CAPS.phone) { phResults(r); return; }   // 手机：按字搜到的在原处标出来，按意思搜到的盖在聊天上面
+  if (r.q !== LAST.q || r.mode !== LAST.mode || !results.classList.contains('open')) return;   // 已经换了词
+  showResults(resultsHTML(r, 'rclose'));
+  const c = $('rclose'); if (c) c.addEventListener('click', () => { closeResults(); });
+};
+
+// 结果里的小图取不到：拿掉（那块照片一张都不剩就整块拿掉）。图片的 error 不冒泡，在捕获阶段接
+results.addEventListener('error', e => {
+  const img = e.target;
+  if (!img || !img.classList || !(img.classList.contains('ps') || img.classList.contains('pic-s'))) return;
+  const block = img.closest('.rphotos');
+  img.remove();
+  if (block && !block.querySelector('img')) block.remove();
+}, true);
+
+results.addEventListener('click', e => {
+  const hit = e.target.closest('.hit, .ps');
+  if (!hit) return;
+  const id = Number(hit.dataset.id);
+  closeResults();
+  if (bridge) bridge.postMessage({ type: 'jump', id }); else window.clawbotFocus(id);
+});
+
+function showMode(m) {
+  MODE = m === 'semantic' ? 'semantic' : 'keyword';
+  $('mk').classList.toggle('on', MODE === 'keyword');
+  $('ms').classList.toggle('on', MODE === 'semantic');
+  qin.placeholder = MODE === 'semantic' ? `说说想找什么，按回车（${FIND}）` : `搜索聊天记录（${FIND}）`;
+}
+function setMode(m) {
+  showMode(m);
+  if (qin.value.trim()) search(true); else qin.focus();
+}
+// 按意思搜要使用者自己配一个嵌入接口（默认没有）。应用连上小bot 后告诉页面配没配：
+// 没配就只有按字搜，连「按字 / 按意思」的切换都不显示；直接在浏览器里打开（没有应用）时两样都显示，看排版
+let SEMANTIC = typeof window.clawbotSemantic === 'boolean' ? window.clawbotSemantic : !bridge;   // 应用可能先说了
+window.clawbotSetSemantic = on => {
+  SEMANTIC = !!on;
+  document.documentElement.classList.toggle('nosemantic', !SEMANTIC);
+  if (!SEMANTIC && MODE === 'semantic') { showMode('keyword'); if (qin.value.trim()) search(true); }
+  if (window.clawbotPhoneSemantic) window.clawbotPhoneSemantic();   // 手机那一节载好以后才有
+};
+window.clawbotSetSemantic(SEMANTIC);
+$('mk').addEventListener('click', () => setMode('keyword'));
+$('ms').addEventListener('click', () => setMode('semantic'));
+qin.addEventListener('input', () => { if (MODE === 'keyword') search(false); else if (!qin.value.trim()) closeResults(); });
+qin.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); search(true); }
+  else if (e.key === 'Escape') { e.preventDefault(); qin.value = ''; closeResults(); LAST = { q: '', mode: '' }; qin.blur(); }
+});
+// 点回搜索框：上次的结果还在就再打开
+qin.addEventListener('focus', () => { if (qin.value.trim() && qin.value.trim() === LAST.q && results.innerHTML) { closeTasks(); results.classList.add('open'); } });
+document.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && (e.key === 'f' || e.key === 'F')) {
+    e.preventDefault();
+    if (CAPS.hostSearch) { if (bridge) bridge.postMessage({ type: 'find' }); }
+    else { qin.focus(); qin.select(); }
+  }
+  else if (e.key === 'Escape' && $('lightbox').classList.contains('open')) closeLightbox();
+  else if (e.key === 'Escape' && results.classList.contains('open') && document.activeElement !== qin) closeResults();
+  else if (e.key === 'Escape' && tasksOpen()) closeTasks();
+});
+
+// 搜索框在外面时（CAPS.hostSearch）：外面的框每次变化调这里，页面这边照样搜、照样显示结果
+//   input(q, mode)   打字（按字时边打边搜，按意思要等回车）   submit(q, mode)  回车
+//   mode(m, q)       换按字 / 按意思                          close()          清空、收起结果（Esc、点 ×）
+//   reopen()         点回搜索框：上次的结果还在就再打开
+if (CAPS.hostSearch) {
+  document.documentElement.classList.add('hostsearch');
+  window.clawbotSearchHost = {
+    input(q, mode) {
+      showMode(SEMANTIC ? mode : 'keyword');
+      qin.value = String(q == null ? '' : q);
+      if (MODE === 'keyword') search(false);
+      else if (!qin.value.trim()) { clearTimeout(timer); closeResults(); LAST = { q: '', mode: '' }; }
+    },
+    submit(q, mode) { showMode(SEMANTIC ? mode : 'keyword'); qin.value = String(q == null ? '' : q); search(true); },
+    mode(m, q) {
+      showMode(SEMANTIC ? m : 'keyword');
+      if (q != null) qin.value = String(q);
+      if (qin.value.trim()) search(true);
+    },
+    close() { clearTimeout(timer); qin.value = ''; closeResults(); LAST = { q: '', mode: '' }; },
+    reopen() { if (qin.value.trim() && qin.value.trim() === LAST.q && results.innerHTML) { closeTasks(); results.classList.add('open'); } },
+  };
+}
+
+// ------------------------------------------------------------------ 发消息
+const sample = [];
+const sendBtn = $('send');
+/** 一条的简短说法（引用条、引用记录里用） */
+const brief = m => (kindText(m) || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+
+// ---- 引用：消息旁边的「引用」→ 输入框上面一条「引用 xx：…」，发的时候一起带上
+let QUOTE = null;
+/** 输入框那一块变高 / 变矮（换行、引用条、要发的图片）：聊天跟着往上推 / 落回来，最后几条不被挡。
+ *  改动前记下离底部多远、改完同步放回去，不靠渲染时序 */
+function keepChat(change) {
+  const fromBottom = wx.scrollHeight - wx.scrollTop - wx.clientHeight;   // 改动前：最下面那条离输入框多远
+  change();
+  wx.scrollTop = wx.scrollHeight - wx.clientHeight - fromBottom;        // 改完照这个距离放回去
+  wxMeasure();
+}
+function startQuote(id) {
+  if (CAPS.phone) { phoneQuote(id); return; }   // 手机：引用交给桌宠的草稿
+  const m = BY_ID.get(id);
+  if (!m || !CAPS.quote) return;
+  QUOTE = { id, from: m.from, text: brief(m) };
+  keepChat(() => {
+    $('qt').textContent = `引用 ${m.from === 'me' ? '我' : BOT}：${QUOTE.text}`;
+    $('quoting').classList.add('open');
+  });
+  for (const r of wx.querySelectorAll('.row.act-on')) r.classList.remove('act-on');
+  inp.focus();
+}
+function clearQuote() {
+  QUOTE = null;
+  keepChat(() => $('quoting').classList.remove('open'));
+  $('qt').textContent = '';
+}
+$('unquote').addEventListener('click', () => { clearQuote(); inp.focus(); });
+
+// ---- 图片和文件：「+」、粘贴、拖进来、截屏；发之前排在输入框上面，可以去掉
+//   网页（files）：文件在页面手里（File），发的时候交给接头去传。
+//   桌宠（shot、paste：聊天记录里也能粘贴附件、截屏）：文件在应用那边，页面只放个样子——
+//     window.clawbotAttach([{ key, name, size, image, thumb }])：放进那一排（key 是应用起的编号；size 是「24 KB」这样的字；
+//       image 是不是图；thumb 是小图的 data: 地址，文件没有）
+//     点 × → { type: 'unattach', key }；点图 → { type: 'openAttachment', key }（应用用自己的看图程序打开）
+//     发的时候 { type: 'send', text, quote, attachments: [key…] }（字可以是空的），应用传上去再发；
+//     没发出去时应用调 clawbotRestoreDraft，带着 attachments（和 clawbotAttach 一样的样子）放回来
+const MAX_FILES = 9, MAX_BYTES = 25 * 1024 * 1024;
+let PENDING = [];
+const human = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+/** 应用那边的附件放进那一排（同一个编号只放一次） */
+function addHost(list) {
+  let added = false;
+  for (const a of Array.isArray(list) ? list : []) {
+    if (!a || typeof a.key !== 'string' || PENDING.some(p => p.host === a.key)) continue;
+    const thumb = typeof a.thumb === 'string' && /^data:image\//.test(a.thumb) ? a.thumb : null;
+    PENDING.push({ host: a.key, name: String(a.name || ''), size: String(a.size || ''), image: !!a.image && !!thumb, url: thumb });
+    added = true;
+  }
+  if (added) renderTray();
+}
+window.clawbotAttach = list => { addHost(list); inp.focus(); };
+function addFiles(list) {
+  if (!CAPS.files) return;
+  const notes = [];
+  for (const f of list) {
+    if (PENDING.length >= MAX_FILES) { notes.push(`一次最多 ${MAX_FILES} 个`); break; }
+    if (f.size > MAX_BYTES) { notes.push(`${f.name} 太大了（最多 25 MB）`); continue; }
+    const image = /^image\/(png|jpe?g|gif|webp|heic|heif|bmp)$/i.test(f.type);
+    PENDING.push({ file: f, image, url: image ? URL.createObjectURL(f) : null });
+  }
+  if (notes.length && typeof window.clawbotBanner === 'function') window.clawbotBanner(notes.join('；'));
+  renderTray();
+}
+function removeFile(i) {
+  const p = PENDING[i];
+  if (!p) return;
+  if (p.host) { if (bridge) bridge.postMessage({ type: 'unattach', key: p.host }); }   // 应用那边把它那份删掉
+  else if (p.url) URL.revokeObjectURL(p.url);
+  PENDING.splice(i, 1);
+  renderTray();
+}
+const nameOf = p => p.host ? p.name : p.file.name;
+const sizeOf = p => p.host ? p.size : human(p.file.size);
+function renderTray() {
+  const tray = $('tray');
+  keepChat(() => {
+    tray.innerHTML = PENDING.map((p, i) => p.image
+      ? `<div class="att" title="${esc(nameOf(p))}"><img src="${esc(p.url)}" alt=""${p.host ? ` data-open="${i}"` : ''}><button class="x" data-rm="${i}" title="不发这张" aria-label="不发这张">×</button></div>`
+      : `<div class="att file" title="${esc(nameOf(p))}"><div class="ic">${esc(extOf(nameOf(p)))}</div><div><div class="name">${esc(nameOf(p))}</div><div class="size">${esc(sizeOf(p))}</div></div><button class="x" data-rm="${i}" title="不发这个" aria-label="不发这个">×</button></div>`).join('');
+    tray.classList.toggle('open', PENDING.length > 0);
+  });
+  updateSend();
+}
+$('tray').addEventListener('click', e => {
+  const t = e.target && e.target.closest ? e.target : null;
+  const rm = t && t.closest('[data-rm]');
+  if (rm) { removeFile(Number(rm.dataset.rm)); return; }
+  const op = t && t.closest('[data-open]');
+  const p = op ? PENDING[Number(op.dataset.open)] : null;
+  if (p && p.host && bridge) bridge.postMessage({ type: 'openAttachment', key: p.host });
+});
+if (CAPS.files) {
+  $('attach').classList.add('on');
+  $('attach').addEventListener('click', () => $('files').click());
+  $('files').addEventListener('change', e => { addFiles([...e.target.files]); e.target.value = ''; inp.focus(); });
+  inp.addEventListener('paste', e => {
+    const fs = e.clipboardData ? [...e.clipboardData.files] : [];
+    if (fs.length) { e.preventDefault(); addFiles(fs); }
+  });
+  let depth = 0;
+  const hasFiles = e => e.dataTransfer && [...(e.dataTransfer.types || [])].includes('Files');
+  document.addEventListener('dragenter', e => { if (hasFiles(e)) { depth++; $('drop').classList.add('open'); } });
+  document.addEventListener('dragleave', e => { if (hasFiles(e) && --depth <= 0) { depth = 0; $('drop').classList.remove('open'); } });
+  document.addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
+  document.addEventListener('drop', e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); depth = 0; $('drop').classList.remove('open');
+    addFiles([...e.dataTransfer.files]);
+  });
+} else if (CAPS.paste && bridge) {
+  // 桌宠：剪贴板里有文件或图的样子，就拦下来交给应用去读（规矩和桌宠的输入框一样，别的文件也收）；
+  // 应用读出来是字，用 clawbotInsertText 放回来。Mac 上 ⌘V 应用自己先接住、到不了这里，这里接的是右键「粘贴」
+  inp.addEventListener('paste', e => {
+    const t = e.clipboardData ? [...(e.clipboardData.types || [])] : [];
+    if (t.includes('Files') || t.some(x => /^image\//i.test(x))) { e.preventDefault(); bridge.postMessage({ type: 'paste' }); }
+  });
+  // 光标在不在搜索框里：应用自己先接住粘贴键时（Mac 的 ⌘V），光标在搜索框里就照常贴进搜索框
+  qin.addEventListener('focus', () => bridge.postMessage({ type: 'searchFocus', on: true }));
+  qin.addEventListener('blur', () => bridge.postMessage({ type: 'searchFocus', on: false }));
+}
+if (CAPS.shot && bridge) {
+  // 桌宠：截屏按钮（应用收起窗口、让你框一块，截好的用 clawbotAttach 放进来）
+  $('shot').classList.add('on');
+  $('shot').addEventListener('click', () => bridge.postMessage({ type: 'shot' }));
+}
+/** 应用拦下的粘贴原来是字：放到光标那里 */
+window.clawbotInsertText = s => { inp.focus(); insertAtCaret(String(s == null ? '' : s)); };
+function downloadFile(id) {
+  const a = document.createElement('a');
+  a.href = mediaURL('file', id);
+  a.download = '';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+function updateSend() { sendBtn.disabled = !inp.value.trim() && PENDING.length === 0; }
+/** 输入框跟着字长高（最多 5 行，CSS 的 max-height 管着） */
+function fit() { keepChat(() => { inp.style.height = 'auto'; inp.style.height = Math.min(inp.scrollHeight, 110) + 'px'; }); }
+/** 在光标处放一段字（能撤销的那种；不行就直接改字） */
+function insertAtCaret(s) {
+  if (!(document.execCommand && document.execCommand('insertText', false, s))) {
+    inp.setRangeText(s, inp.selectionStart, inp.selectionEnd, 'end');
+    updateSend();
+  }
+  fit();
+}
+/** 在光标处换行 */
+function newline() { insertAtCaret('\n'); }
+inp.title = /Mac/.test(navigator.platform) ? '回车发送，⌘+回车换行' : '回车发送，Ctrl+回车换行';
+function send() {
+  const v = inp.value.trim();
+  const files = PENDING.filter(p => p.file).map(p => p.file);
+  const keys = PENDING.filter(p => p.host).map(p => p.host);
+  if (!v && !files.length && !keys.length) return;
+  closeTasks();   // 在任务历史那一页上发消息：回到聊天，看得见刚发的这条
+  const msg = { type: 'send', text: v };
+  if (QUOTE) msg.quote = QUOTE.id;
+  if (files.length) msg.files = files;
+  if (keys.length) msg.attachments = keys;
+  const quote = QUOTE;
+  inp.value = '';
+  fit();
+  for (const p of PENDING) if (p.url && !p.host) URL.revokeObjectURL(p.url);
+  PENDING = []; renderTray(); clearQuote();
+  sendBtn.disabled = true;
+  if (bridge) bridge.postMessage(msg);
+  else {
+    const t = Date.now();
+    for (const f of files) sample.push({ id: sample.length + 1, from: 'me', kind: /^image\//.test(f.type) ? 'photo' : 'file', file: { name: f.name, size: human(f.size) }, time: t, ch: 'desktop' });
+    if (v) sample.push({ id: sample.length + 1, from: 'me', kind: 'text', text: v, time: t, ch: 'desktop', ...(quote ? { quote: quote.text, quoteId: quote.id } : {}) });
+    render(sample, false, true);
+  }
+}
+/** 没发出去（应用那边说的）：字、引用、图片和文件都放回去，不丢 */
+// 公告板（clawbot 的收件箱和 bot 派出去的活，inbox.ts）：应用收到事件流里的 board，就把整份交给 clawbotBoard。
+// 照待办清单的样子：一件一行，左边一个细线小图标说进度；上面那行（「公告板」、一个小圈和做完几件）点了收起或展开，
+// 点一件看来处、结果和能做的事。
+// 超过 5 件折起其余的。按钮发 {type:'board', key, do}，应用做完用 clawbotBoardResult 回一句；
+// 「打开评论」发 {type:'open', url}（只有 obsidian:// 的链接）
+const board = $('board');
+const BOARD_SHOWN = 5;
+const BOARD_ACT = { now: '现在做', later: '明早做', ignore: '忽略', restore: '恢复', stop: '停' };
+const BOARD_LIVE = new Set(['submitted', 'working', 'input-required', 'running', 'question']);
+const BOARD_RING = '<circle cx="8" cy="8" r="6.25"/>';
+const BOARD_DOT = (y) => `<circle cx="8" cy="${y}" r=".6" fill="currentColor" stroke="none"/>`;
+const BOARD_ICON = {
+  queued: BOARD_RING,
+  later: `${BOARD_RING}<path d="M8 5.1V8l1.9 1.2"/>`,
+  working: '<circle cx="8" cy="8" r="6.25" opacity=".3"/><path class="bspin" d="M8 1.75a6.25 6.25 0 0 1 6.25 6.25"/>',
+  ask: `${BOARD_RING}<path d="M6.35 6.35a1.65 1.65 0 1 1 2.45 1.45c-.5.27-.8.6-.8 1.1v.15"/>${BOARD_DOT(10.95)}`,
+  done: `${BOARD_RING}<path d="M5.3 8.2l1.8 1.8 3.6-3.9"/>`,
+  failed: `${BOARD_RING}<path d="M8 4.9v3.5"/>${BOARD_DOT(10.85)}`,
+  off: `${BOARD_RING}<path d="M5.4 8h5.2"/>`,
+};
+const boardSvg = inner => `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
+const boardKind = e => {
+  switch (e.state) {
+    case 'submitted': return typeof e.until === 'number' ? 'later' : 'queued';
+    case 'working': case 'running': return 'working';
+    case 'input-required': case 'question': return 'ask';
+    case 'completed': case 'done': return 'done';
+    case 'failed': case 'stopped': return 'failed';
+    default: return 'off';
+  }
+};
+let boardSnap = null, boardAll = false, boardPick = null, boardShut = false;
+// 自动收起（和 Claude desktop 的待办一样）：有活在排队、在做、等你回答时展开；这一波都做完了，
+// 过 3 秒自己收起，只剩「公告板 · ◌ 3/3」那一行。中间手动收起或展开的，管到这一波结束、或者下一波开始。
+// 上一次看到的活不活跃（active）和收没收（shut）记在 localStorage：重开页面时照旧，不会乱翻。
+// 键名在 BOARD_PREFIX 下；还没有时读一次 2.0 以前的页面记的（旧前缀），之后只写新的
+const BOARD_PREFIX = 'clawbot.board.', OLD_BOARD_PREFIX = 'dimoo.board.';
+const boardRead = k => { const v = localStorage.getItem(BOARD_PREFIX + k); return v !== null ? v : localStorage.getItem(OLD_BOARD_PREFIX + k); };
+const BOARD_SETTLE_MS = 3000;
+let boardActive = null, boardSettle = 0;
+try {
+  boardShut = boardRead('shut') === '1';
+  const a = boardRead('active');
+  boardActive = a === null ? null : a === '1';
+} catch { /* no storage */ }
+const boardKeep = (k, v) => { try { localStorage.setItem(BOARD_PREFIX + k, v); } catch { /* no storage */ } };
+const boardSetShut = v => { boardShut = v; boardKeep('shut', v ? '1' : '0'); };
+// 桌宠的公告板浮窗（boardOnly）：从公告板按钮点开，点开就是展开的；不自动收起，也不碰聊天记录窗口记的收起状态
+if (CAPS.boardOnly) boardShut = false;
+/** A new board: on the turn of a wave, open (work started) or fold (all done; a moment later if it was on screen). */
+function boardFollow(list, seen) {
+  const active = list.some(e => BOARD_LIVE.has(e.state));
+  if (active === boardActive) return;
+  boardActive = active;
+  boardKeep('active', active ? '1' : '0');
+  clearTimeout(boardSettle);
+  if (active) boardSetShut(false);
+  else if (seen && list.length > 0 && !boardShut) {
+    boardSettle = setTimeout(() => { if (boardActive === false) { boardSetShut(true); drawBoard(); } }, BOARD_SETTLE_MS);
+  } else boardSetShut(true);
+}
+/** Board-only (the pet's panel): tell the app how tall the card is (0 = nothing to show); it sizes the panel to it.
+ *  The width too: folded, the card only wraps its line, and the app lets clicks beside it through.
+ *  Measured right away (reading scrollHeight lays the page out): the panel is not on screen until it knows the size,
+ *  and a page that is not on screen gets no animation frames. */
+function boardSize() {
+  if (!CAPS.boardOnly || !bridge) return;
+  const open = board.classList.contains('open');
+  bridge.postMessage({ type: 'boardSize', height: open ? Math.ceil(board.scrollHeight) : 0, width: open ? Math.ceil(board.getBoundingClientRect().width) : 0 });
+}
+const boardBusy = new Set(), boardSaid = new Map();
+const boardTime = ms => {
+  const d = new Date(ms), p = n => String(n).padStart(2, '0'), now = new Date();
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  return d.toDateString() === now.toDateString() ? hm : `${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm}`;
+};
+const boardEl = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+/** The small ring in the top line: how much of the list is finished. */
+const boardRing = (done, total) => {
+  const r = 4.75, c = 2 * Math.PI * r, f = total > 0 ? done / total : 0;
+  return `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="6" cy="6" r="${r}" opacity=".3"/>`
+    + `<circle cx="6" cy="6" r="${r}" stroke-dasharray="${(c * f).toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 6 6)"/></svg>`;
+};
+function boardDetail(e) {
+  const d = boardEl('div', 'bd');
+  const note = typeof e.note === 'string' ? e.note.split('/').pop().replace(/\.md$/i, '') : '';
+  d.append(boardEl('div', null, [e.label || e.state, e.from, note && `「${note}」`, boardTime(e.at)].filter(Boolean).join(' · ')));
+  // bot 问你的话在 result 里（等你回答的时候），做完了的结果也在那里；正在做的不显示
+  const words = boardSaid.get(e.key) || e.why || (BOARD_LIVE.has(e.state) && boardKind(e) !== 'ask' ? '' : e.result) || '';
+  if (words) d.append(boardEl('div', 'bw', words));
+  const ops = boardEl('div', 'bops');
+  for (const a of Array.isArray(e.actions) ? e.actions : []) {
+    if (!BOARD_ACT[a]) continue;
+    const b = boardEl('button', null, BOARD_ACT[a]);
+    b.dataset.key = e.key; b.dataset.act = a; b.disabled = boardBusy.has(e.key);
+    ops.append(b);
+  }
+  if (typeof e.link === 'string' && e.link.startsWith('obsidian://')) {
+    const b = boardEl('button', null, '打开评论');
+    b.dataset.act = 'open'; b.dataset.url = e.link;
+    ops.append(b);
+  }
+  if (ops.childElementCount > 0) d.append(ops);
+  return d;
+}
+/** The task history that came with the board: never on the pets' panel, which cannot open the window. */
+const boardHistory = () => (!CAPS.boardOnly && boardSnap && Array.isArray(boardSnap.history) ? boardSnap.history : []);
+/** The top line, with 任务历史 on its right when there is a history. */
+function boardTop(head) {
+  if (boardHistory().length === 0) return head;
+  const top = boardEl('div', 'btop');
+  const hist = boardEl('button', 'bhist', '任务历史');
+  hist.dataset.act = 'history';
+  top.append(head, hist);
+  return top;
+}
+function drawBoard() {
+  const list = boardSnap && Array.isArray(boardSnap.entries) ? boardSnap.entries : [];
+  const past = boardHistory().length > 0;
+  board.classList.toggle('open', list.length > 0 || past);
+  board.classList.toggle('shut', boardShut);
+  if (list.length === 0 && !past) { board.replaceChildren(); boardSize(); return; }
+  if (list.length === 0) {
+    // 最近一天没有事（做完的过一天就从公告板上下去了）：只剩「公告板 · 任务历史」这一行
+    const idle = boardEl('span', 'bh bidle', '公告板');
+    board.replaceChildren(boardTop(idle));
+    boardSize();
+    return;
+  }
+  const done = list.filter(e => !BOARD_LIVE.has(e.state)).length;
+  const head = boardEl('button', 'bh');
+  head.dataset.act = 'shut';
+  head.title = typeof boardSnap.next === 'number' ? `下一轮 ${boardTime(boardSnap.next)}` : '';
+  head.append('公告板');
+  head.insertAdjacentHTML('beforeend', '<svg class="bchev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3l3 3-3 3"/></svg>');
+  head.insertAdjacentHTML('beforeend', boardRing(done, list.length));
+  head.append(`${done}/${list.length}`);
+  const box = boardEl('div', 'bbox');
+  for (const e of boardAll ? list : list.slice(0, BOARD_SHOWN)) {
+    const row = boardEl('button', `bi${BOARD_LIVE.has(e.state) ? '' : ' bdone'}`);
+    row.dataset.key = e.key; row.dataset.act = 'pick'; row.title = e.label || e.state;
+    row.innerHTML = boardSvg(BOARD_ICON[boardKind(e)]);
+    row.append(boardEl('span', 'bt', e.title || ''));
+    box.append(row);
+    if (boardPick === e.key) box.append(boardDetail(e));
+  }
+  if (list.length > BOARD_SHOWN) {
+    const more = boardEl('button', 'bmore', boardAll ? '收起' : `还有 ${list.length - BOARD_SHOWN} 件`);
+    more.dataset.act = 'more';
+    box.append(more);
+  }
+  board.replaceChildren(boardTop(head), box);
+  boardSize();
+}
+window.clawbotBoard = snap => {
+  const seen = boardSnap !== null && board.classList.contains('open');   // a board was on screen before this one
+  boardSnap = snap && typeof snap === 'object' ? snap : null;
+  if (!CAPS.boardOnly) boardFollow(boardSnap && Array.isArray(boardSnap.entries) ? boardSnap.entries : [], seen);
+  drawBoard();
+  tasksRefresh();
+};
+window.clawbotBoardResult = r => {
+  if (!r || typeof r.key !== 'string') return;
+  boardBusy.delete(r.key);
+  if (typeof r.message === 'string' && r.message) {
+    boardSaid.set(r.key, r.ok ? r.message : `没成：${r.message}`);
+    setTimeout(() => { boardSaid.delete(r.key); drawBoard(); }, 6000);
+  }
+  drawBoard();
+};
+board.addEventListener('click', ev => {
+  const b = ev.target.closest('button');
+  if (!b || !board.contains(b)) return;
+  const act = b.dataset.act;
+  if (act === 'shut') {
+    if (CAPS.boardOnly) return;          // 桌宠的浮窗不收起：收回去点宠物头边的公告板按钮
+    clearTimeout(boardSettle);
+    boardSetShut(!boardShut);
+    drawBoard();
+    return;
+  }
+  if (act === 'more') { boardAll = !boardAll; drawBoard(); return; }
+  if (act === 'pick') { boardPick = boardPick === b.dataset.key ? null : b.dataset.key; drawBoard(); return; }
+  if (act === 'history') { openTasks(); return; }
+  if (!bridge) return;
+  if (act === 'open') { bridge.postMessage({ type: 'open', url: b.dataset.url }); return; }
+  const key = b.dataset.key;
+  if (!key || !act || boardBusy.has(key)) return;
+  boardBusy.add(key);
+  drawBoard();
+  bridge.postMessage({ type: 'board', key, do: act });
+});
+
+// 任务历史（公告板只留最近一天的，以前的都在这里）：board 里带来的 history，所有任务按提交时间从新到旧、
+// 按天分组；点一件露出来处、要求和结果（都截过：完整的回复在 AlphainO 的评论里，派的活在微信上）。
+// 盖住聊天记录，和搜索结果一样；「回到聊天」或 Esc 回去。来了新的 board 就照着重画，展开的那件和滚到哪里都不变
+const tasksEl = $('tasks');
+let tasksPick = null;
+const tasksOpen = () => tasksEl.classList.contains('open');
+const TASK_WEEK = '日一二三四五六';
+function taskDay(ms) {
+  const d = new Date(ms), now = new Date(), p = n => String(n).padStart(2, '0');
+  const start = x => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((start(now) - start(d)) / 864e5);
+  if (days === 0) return '今天';
+  if (days === 1) return '昨天';
+  return `${d.getFullYear() === now.getFullYear() ? '' : `${d.getFullYear()}-`}${p(d.getMonth() + 1)}-${p(d.getDate())} 周${TASK_WEEK[d.getDay()]}`;
+}
+const taskHm = ms => { const d = new Date(ms), p = n => String(n).padStart(2, '0'); return `${p(d.getHours())}:${p(d.getMinutes())}`; };
+/** One line of words under a task: a label in grey, then the words. */
+function taskWords(label, text) {
+  const w = boardEl('div', 'tkw');
+  w.append(boardEl('b', null, label), text);
+  return w;
+}
+function taskDetail(e) {
+  const d = boardEl('div', 'tkd');
+  const note = typeof e.note === 'string' ? e.note.split('/').pop().replace(/\.md$/i, '') : '';
+  const ended = !BOARD_LIVE.has(e.state) && typeof e.updatedAt === 'number' ? `${boardTime(e.updatedAt)} 结束` : '';
+  d.append(boardEl('div', null, [e.label || e.state, e.from, note && `「${note}」`, `${boardTime(e.at)} 提交`, ended].filter(Boolean).join(' · ')));
+  // 正文里打的 @（place body）：quote 就是那一行自己，和「要求」重复，不当划线列
+  if (typeof e.quote === 'string' && e.quote && e.place !== 'body' && e.quote !== e.text) d.append(taskWords('划线', `「${e.quote}」`));
+  if (typeof e.text === 'string' && e.text) d.append(taskWords('要求', e.text));
+  // 和公告板一样：bot 问你的话、做完以后的结果才列；还在做的，result 里是进度或者已经答过的旧问题，不列
+  const asking = boardKind(e) === 'ask';
+  if (typeof e.result === 'string' && e.result && (asking || !BOARD_LIVE.has(e.state))) d.append(taskWords(asking ? '问你' : '结果', e.result));
+  if (typeof e.why === 'string' && e.why) d.append(taskWords('说明', e.why));
+  if (typeof e.link === 'string' && e.link.startsWith('obsidian://')) {
+    const ops = boardEl('div', 'tkops');
+    const b = boardEl('button', null, '打开评论');
+    b.dataset.act = 'open'; b.dataset.url = e.link;
+    ops.append(b);
+    d.append(ops);
+  }
+  return d;
+}
+/** The first row or opened detail at the top of the list now, and how far below the top it sits: put back after a
+ *  redraw (a new task at the top of the list would otherwise push what you are reading down a row). */
+function tasksAnchor() {
+  const head = tasksEl.querySelector('.tkhead');
+  const top = tasksEl.getBoundingClientRect().top + (head ? head.offsetHeight : 0);
+  for (const el of tasksEl.querySelectorAll('.tki, .tkd')) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom > top) return { cls: el.className.split(' ')[0], key: el.dataset.key, off: r.top - top };
+  }
+  return null;
+}
+function tasksPutBack(anchor) {
+  if (!anchor) return false;
+  const el = [...tasksEl.querySelectorAll(`.${anchor.cls}`)].find(x => x.dataset.key === anchor.key);
+  if (!el) return false;
+  const head = tasksEl.querySelector('.tkhead');
+  const top = tasksEl.getBoundingClientRect().top + (head ? head.offsetHeight : 0);
+  tasksEl.scrollTop += el.getBoundingClientRect().top - top - anchor.off;
+  return true;
+}
+function drawTasks(keepScroll) {
+  const list = boardHistory();
+  const total = boardSnap && typeof boardSnap.historyTotal === 'number' ? boardSnap.historyTotal : list.length;
+  const top = tasksEl.scrollTop;
+  const anchor = keepScroll ? tasksAnchor() : null;
+  // The button that has the keyboard (a row, 回到聊天, 打开评论): the same one gets it back after the redraw
+  const fa = document.activeElement;
+  const refocus = fa && fa.tagName === 'BUTTON' && tasksEl.contains(fa) ? [fa.dataset.act || '', fa.dataset.key || '', fa.dataset.url || ''].join('\n') : null;
+  const head = boardEl('div', 'tkhead');
+  const back = boardEl('button', 'tkx', '回到聊天');
+  back.dataset.act = 'close';
+  head.append(boardEl('b', null, '任务历史'), boardEl('span', null, total ? `${total} 件` : ''), back);
+  const parts = [head];
+  let day = '', group = null;
+  for (const e of list) {
+    const d = taskDay(e.at);
+    if (d !== day || !group) { day = d; group = boardEl('div', 'tklist'); parts.push(boardEl('div', 'tkday', d), group); }
+    const row = boardEl('button', `tki${BOARD_LIVE.has(e.state) ? '' : ' tkdone'}`);
+    row.dataset.key = e.key; row.dataset.act = 'pick'; row.title = e.label || e.state;
+    row.innerHTML = boardSvg(BOARD_ICON[boardKind(e)]).replace('class="bspin"', 'class="tkspin"');
+    row.append(boardEl('span', 'tkt', e.title || ''), boardEl('span', 'tktime', taskHm(e.at)));
+    group.append(row);
+    if (tasksPick === e.key) { const detail = taskDetail(e); detail.dataset.key = e.key; group.append(detail); }
+  }
+  if (list.length === 0) parts.push(boardEl('div', 'tkend', '还没有任务'));
+  else if (total > list.length) parts.push(boardEl('div', 'tkend', `只列出了最近 ${list.length} 件，更早的 ${total - list.length} 件还在记录里`));
+  tasksEl.replaceChildren(...parts);
+  if (keepScroll && !tasksPutBack(anchor)) tasksEl.scrollTop = top;
+  if (refocus !== null) {
+    const b = [...tasksEl.querySelectorAll('button')].find(x => [x.dataset.act || '', x.dataset.key || '', x.dataset.url || ''].join('\n') === refocus);
+    if (b) b.focus({ preventScroll: true });
+  }
+  tasksSig = tasksSigNow();
+  tasksStale = false;
+}
+// 开着任务历史时来了新的公告板：任务历史变了才重画；正在选字、按着鼠标时先不画（重画会把选中的字、这一下点击弄没），
+// 松开、选区收起以后补画
+let tasksSig = '', tasksStale = false, tasksPress = false;
+const tasksSigNow = () => JSON.stringify([boardSnap && boardSnap.historyTotal, boardHistory()]);
+function tasksBusy() {
+  if (tasksPress) return true;
+  const sel = window.getSelection ? window.getSelection() : null;
+  return !!(sel && !sel.isCollapsed && sel.rangeCount > 0 && tasksEl.contains(sel.getRangeAt(0).commonAncestorContainer));
+}
+function tasksRefresh() {
+  if (!tasksOpen() || tasksSigNow() === tasksSig) { tasksStale = false; return; }
+  if (tasksBusy()) { tasksStale = true; return; }
+  drawTasks(true);
+}
+tasksEl.addEventListener('pointerdown', () => { tasksPress = true; });
+// 松开以后等这一下的 click 先处理完再补画（不然点的那一行在 click 之前就被换掉了）
+const tasksRelease = () => { if (!tasksPress) return; tasksPress = false; if (tasksStale) setTimeout(tasksRefresh, 0); };
+document.addEventListener('pointerup', tasksRelease, true);
+document.addEventListener('pointercancel', tasksRelease, true);
+window.addEventListener('blur', tasksRelease);
+document.addEventListener('selectionchange', () => { if (tasksStale && !tasksBusy()) tasksRefresh(); });
+function openTasks() {
+  closeResults();
+  tasksPick = null;
+  drawTasks(false);
+  tasksEl.classList.add('open');
+  tasksEl.scrollTop = 0;
+}
+function closeTasks() { tasksEl.classList.remove('open'); }
+tasksEl.addEventListener('click', ev => {
+  const b = ev.target.closest('button');
+  if (!b || !tasksEl.contains(b)) return;
+  const act = b.dataset.act;
+  if (act === 'close') { closeTasks(); return; }
+  if (act === 'pick') { tasksPick = tasksPick === b.dataset.key ? null : b.dataset.key; drawTasks(true); return; }
+  if (act === 'open' && bridge) bridge.postMessage({ type: 'open', url: b.dataset.url });
+});
+
+window.clawbotRestoreDraft = d => {
+  if (!d) return;
+  if (d.text && !inp.value.trim()) { inp.value = d.text; fit(); }
+  if (d.quote != null && BY_ID.has(d.quote)) startQuote(d.quote);
+  if (d.files && d.files.length) addFiles(d.files);
+  if (d.attachments && d.attachments.length) addHost(d.attachments);
+  updateSend();
+};
+// keyCode 229：输入法正在上屏的那一下回车（WebKit 先结束输入法、再送这个回车，isComposing 已经是 false），别当成发送
+// 回车发送；⌘（Mac）、Ctrl（Windows）、⇧ 或 ⌥ 加回车换行（和微信一样）
+inp.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) newline(); else send();
+  }
+  else if (e.key === 'Escape' && QUOTE) { e.preventDefault(); e.stopPropagation(); clearQuote(); }
+});
+inp.addEventListener('input', () => { updateSend(); fit(); });
+$('send').addEventListener('click', () => { send(); inp.focus(); });
+
+// ------------------------------------------------------------------ 手机（clawbotCaps.phone）
+// 桌宠点宠物头边的聊天记录按钮：聊天记录从按钮里长成一部手机。屏幕和边框是应用画的，
+// 这一页只管屏幕里面：顶上状态栏、整段聊天、底上搜索。草稿是宠物头顶那个绿气泡（应用自己的），不在页面里。
+// 应用调这些（给的都是原样的数据，怎么写由页面定：Windows 给一样的数据）：
+//   clawbotPhoneLayout({ w, h, list: { left, right, bottom }, draft: { right, bottom, height, width } })
+//       聊天那一列离屏幕左右边、底边多远，草稿离右边、底边多远（都从屏幕算）；草稿长高了、手机挪了地方时再调
+//   clawbotPhoneFramed(on)    边框长出来了（停稳了）：状态栏这时才出来；收的时候先 false
+//   clawbotPhoneClosing(on)   开始收了（true）：说明、搜索、大图都收掉，聊天滑回最新；收完了（false）：选着的字放掉
+//   clawbotPhoneStatus({ now, think, bar, quota, hub })   状态栏要的：
+//       think   小bot 在回电脑上的消息
+//       bar     小bot 推来的（clawbot pet-bar）：next 下一个提醒 { id, at, title, repeat }、wechat { state, since, why }、model
+//       quota   应用给的额度（windows：session 5 小时 / weekly / monthly，remaining 是剩下的百分比）
+//       hub     桌宠和小bot 连没连着：on（设置了）connected offline（连不上 10 秒了）failed（要人修的错）local host
+//   clawbotPhoneSearch({ on, draft, land })   宠物的搜索按钮：开搜（草稿里的字放在「回到草稿」那一小条上）/ 关搜（停在原处；
+//       land: 'latest' 滑回最新：右键引用了一条）
+//   clawbotPhoneEscape()      Esc（在草稿那边按的）：收掉一样（说明、大图、搜索）回 true，没有可收的回 false（应用就收手机）
+//   clawbotPhoneCloseBig()    收起大图（看大图时右键引用了那一张）
+//   clawbotSearchResults / clawbotFocus   和窗口里同一个，只是搜到的在原处标出来
+// 页面发给应用：quote{id}（引用交给草稿）、search{on:false, land:'here'|'latest'}（页面这边关了搜索）、query{q}、jump{id}、
+//   older、selection{text}（选着的字：草稿那边按 ⌘C 时拷它）、menu{id, sel} / menu{sel}（右键，CAPS.menu：应用弹菜单）
+const PH = { st: null, framed: false, searching: false, q: '', hits: [], cur: -1, total: 0, qTimer: 0,
+  tip: null, tipEl: null, tipTimer: 0, sel: null, selTimer: 0, jumps: new Map(), whenKey: '' };
+const phRoot = document.documentElement;
+const PH_SMOOTH = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+/** 时间：数字（毫秒，或者秒）、ISO 字串都认 */
+const phMs = v => typeof v === 'number' ? (v < 1e11 ? v * 1000 : v) : typeof v === 'string' && v ? Date.parse(v) : NaN;
+/** 9:05、15:00（状态栏和说明里的钟点，像手机那样小时不补 0） */
+const phHm = t => { const d = new Date(t); return d.getHours() + ':' + pad(d.getMinutes()); };
+/** t 是今天（0）、明天（1）…（按这台电脑的日历） */
+function phDay(t, now) {
+  const day0 = x => { const d = new Date(x); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
+  return Math.round((day0(t) - day0(now)) / 864e5);
+}
+
+// ---- 摆放：聊天那一列的左右和底跟着应用给的走；草稿长高了，聊天往上让（离底多远不变）
+window.clawbotPhoneLayout = L => {
+  if (!CAPS.phone || !L || !L.list || !L.draft) return;
+  const px = (k, v) => phRoot.style.setProperty(k, (Number(v) || 0) + 'px');
+  keepChat(() => {
+    px('--ph-l', L.list.left); px('--ph-r', L.list.right); px('--ph-b', L.list.bottom);
+    px('--ph-dr', L.draft.right); px('--ph-db', L.draft.bottom);
+  });
+  phScrolled();
+  if (PH.tip) phShowTip(PH.tip);
+};
+window.clawbotPhoneFramed = on => {
+  PH.framed = !!on;
+  phRoot.classList.toggle('ph-framed', PH.framed);
+  if (!PH.framed) phHideTip();
+};
+window.clawbotPhoneClosing = on => {
+  if (on) {
+    phHideTip();
+    phSearchOff('here', false);
+    closeLightbox();
+    wx.scrollTo({ top: wx.scrollHeight, behavior: PH_SMOOTH });   // 边框缩回去的那一下，聊天滑回最新（缩回按钮时看到的是最新的）
+  } else {
+    // 收完了（慢慢收和「马上拿下来」都是）：说明、搜索、大图都不留。收到一半又打开的不来这里：开始收时那个 true
+    // 已经收掉说明、搜索、大图，重新打开时 clawbotRender(scroll: true) 把聊天重画到最底
+    phHideTip();
+    phSearchOff('here', false);
+    closeLightbox();
+    const s = window.getSelection && window.getSelection();
+    if (s && s.rangeCount) s.removeAllRanges();
+    wx.scrollTop = wx.scrollHeight;
+    phScrolled();
+  }
+};
+
+// ---- 状态栏：左边下一个提醒（在想时是「在想」，连不上时是「离线」），信号是微信，Wi-Fi 是 DSH，电池是额度
+/** 下一个提醒：24 小时以内、还没到的才算 */
+function phNext(n, now) {
+  if (!n || typeof n !== 'object') return null;
+  const t = phMs(n.at);
+  if (!Number.isFinite(t) || t <= now || t - now > 24 * 3600e3) return null;
+  return { t, title: String(n.title == null ? '' : n.title).replace(/\s+/g, ' ').trim(), repeat: !!n.repeat };
+}
+/** 额度：平常是 5 小时那一格；本周或本月那一格不到 10% 了就换成它（红的；5 小时那格更少也换，两样都低时显示少的那个长的）。
+ *  5 小时那一格标着「不计」就不看它，看总的那个数（给的是本周的）。
+ *  没有分格的：remaining 按 limit 折成百分比（额度类没写 limit 的当满 100）；预付的余额（钱）不画电池 */
+function phQuota(q) {
+  if (!q || typeof q !== 'object' || q.ok === false) return null;
+  const num = v => { const n = Number(v); return v == null || v === '' || !Number.isFinite(n) ? null : Math.max(0, Math.min(100, n)); };
+  const ws = (Array.isArray(q.windows) ? q.windows : []).filter(w => w && typeof w === 'object')
+    .map(w => ({ kind: w.kind, n: num(w.remaining), h: Number(w.resetsInHours), label: String(w.label == null ? '' : w.label) }))
+    .filter(w => w.n != null);
+  const ses = ws.find(w => w.kind === 'session' && !w.label.includes('不计')) || null;
+  const long = ws.filter(w => (w.kind === 'weekly' || w.kind === 'monthly') && w.n < 10).sort((a, b) => a.n - b.n)[0];
+  let pick = long || ses;
+  if (!pick) {
+    const rem = Number(q.remaining), lim = q.limit == null || q.limit === '' ? (q.kind === 'quota' ? 100 : NaN) : Number(q.limit);
+    if (q.kind === 'prepaid' || q.remaining == null || q.remaining === '' || !Number.isFinite(rem) || !Number.isFinite(lim) || lim <= 0) return null;
+    pick = { kind: 'total', n: Math.max(0, Math.min(100, rem / lim * 100)), h: NaN };
+  }
+  const n = Math.round(pick.n);
+  return { kind: pick.kind, n, h: pick.h, red: pick === long || n <= 20 };
+}
+/** 现在该怎么画：都从应用给的原样数据算出来 */
+function phView() {
+  const st = PH.st || {}, hub = st.hub && typeof st.hub === 'object' ? st.hub : {};
+  const bar = st.bar && typeof st.bar === 'object' ? st.bar : null;
+  const now = Date.now();
+  // 连不上小bot（DSH 没在跑、地址或令牌不对、还没设置）；应用还没说过（刚载入）时不算
+  const down = !!PH.st && (!hub.on || !!hub.offline || !!hub.failed);
+  return { hub, bar, now, down, think: !down && !!st.think, next: !down && bar ? phNext(bar.next, now) : null, quota: phQuota(st.quota) };
+}
+function phDrawBar() {
+  const v = phView();
+  phRoot.classList.toggle('ph-down', v.down);
+  phRoot.classList.toggle('ph-think', v.think);
+  phRoot.classList.toggle('ph-none', !v.down && !v.think && !v.next);
+  if (v.next) {
+    $('ph-nt').textContent = (phDay(v.next.t, v.now) === 1 ? '明天 ' : '') + phHm(v.next.t);
+    $('ph-what').textContent = v.next.title;
+  }
+  const w = v.bar && v.bar.wechat && typeof v.bar.wechat === 'object' ? v.bar.wechat : null;
+  const sig = document.querySelector('#ph-sbar .ph-sig');
+  sig.style.display = w || v.down ? '' : 'none';          // 小bot 还不会报微信（旧版）：不画信号
+  sig.classList.toggle('dim', v.down || (!!w && w.state === 'down'));
+  sig.classList.toggle('vague', !v.down && !!w && w.state !== 'up' && w.state !== 'down');
+  const wifi = document.querySelector('#ph-sbar .ph-wifi');
+  wifi.classList.toggle('dim', v.down);
+  wifi.classList.toggle('cut', v.down);
+  wifi.classList.toggle('vague', !v.down && !v.hub.connected);
+  const bat = document.querySelector('#ph-sbar .ph-bat');
+  bat.classList.toggle('gone', !v.quota);
+  if (v.quota) {
+    bat.querySelector('.ph-cell').style.setProperty('--lv', v.quota.n + '%');
+    bat.classList.toggle('red', v.quota.red);
+    for (const t of bat.querySelectorAll('.ph-bn')) t.textContent = String(v.quota.n);
+  }
+}
+window.clawbotPhoneStatus = st => {
+  PH.st = st && typeof st === 'object' ? st : null;
+  phDrawBar();
+  phScrolled();                 // 左边的提醒变了：中间的日期重新挑写法
+  if (PH.tip) phShowTip(PH.tip);
+};
+
+// ---- 点状态栏上的东西：从那个图标那里往下长出一个胶囊，说一句（一句标题、一句补充，都短）；3 秒后自己收起
+const PH_G = {
+  bell: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2.2 2.2 0 0 0 4 0"/></svg>',
+  dots: '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5.5" cy="12" r="2.2"/><circle cx="12" cy="12" r="2.2"/><circle cx="18.5" cy="12" r="2.2"/></svg>',
+  off: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><path d="M6.6 6.6l10.8 10.8"/></svg>',
+  bars: '<svg viewBox="0 0 18 12" fill="currentColor"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1"/><rect x="15" y="0" width="3" height="12" rx="1"/></svg>',
+  wifi: cut => '<svg viewBox="0 0 16 12" fill="currentColor"><path d="M8 11.5 5.6 9a3.4 3.4 0 0 1 4.8 0zM3.4 6.8a6.5 6.5 0 0 1 9.2 0l-1.5 1.5a4.4 4.4 0 0 0-6.2 0zM1 4.4a9.9 9.9 0 0 1 14 0l-1.5 1.5a7.8 7.8 0 0 0-11 0z"/>'
+    + (cut ? '<path d="M2.2 .8 14 11.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>' : '') + '</svg>',
+  bat: p => '<svg viewBox="0 0 30 13"><rect x=".75" y=".75" width="24.5" height="11.5" rx="3.6" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".45"/>'
+    + `<rect x="2.5" y="2.5" width="${(21 * p / 100).toFixed(1)}" height="8" rx="2" fill="currentColor"/><rect x="27" y="4" width="2" height="5" rx="1" fill="currentColor" opacity=".45"/></svg>`,
+};
+const PH_TINT = { acc: '#fff0e8', gray: '#f1edea', wx: '#e7f7ec', net: '#e8effc', bat: '#e9f7ec', low: '#ffeceb' };
+const PH_WECHAT = {
+  failing: ['微信连不上', '正在重连'],
+  'stale-token': ['微信要重新登录', '终端运行 clawbot login 扫码'],   // 设置里没有扫码：在终端运行 npx -y -p wechat-clawbot clawbot login
+  'no-account': ['还没绑微信', '终端运行 clawbot login 扫码'],
+  off: ['微信没开', '小bot 设置里关着'],
+  stopped: ['微信停了', 'DSH 重启后再连'],
+};
+/** 说明写什么：{ t 标题, d 补充, i 图标, c 颜色 }；没什么可说的回 null */
+function phTipData(k) {
+  const v = phView(), hub = v.hub;
+  if (k === 'lead') {
+    if (v.down) return { t: '离线', d: '现在发不出去', i: PH_G.off, c: 'gray' };
+    if (v.think) return { t: `${BOT} 在想`, d: '回你的消息', i: PH_G.dots, c: 'acc' };
+    if (v.next) return { t: `${phDay(v.next.t, v.now) === 1 ? '明天' : '今天'} ${phHm(v.next.t)}`, d: v.next.title, i: PH_G.bell, c: 'acc' };
+    return null;
+  }
+  if (k === 'wechat') {
+    if (v.down) return { t: '微信', d: '连上小bot 才知道', i: PH_G.bars, c: 'gray' };
+    const w = v.bar && v.bar.wechat;
+    if (!w || typeof w !== 'object') return null;
+    if (w.state === 'up') return { t: '微信连着', d: '在收消息', i: PH_G.bars, c: 'wx' };
+    if (w.state === 'down') { const s = PH_WECHAT[w.why] || ['微信连不上', '']; return { t: s[0], d: s[1], i: PH_G.bars, c: 'gray' }; }
+    return { t: '微信', d: '还不知道连没连着', i: PH_G.bars, c: 'gray' };
+  }
+  if (k === 'dsh') {
+    if (!hub.on) return { t: '没连小bot', d: '在设置里打开', i: PH_G.wifi(true), c: 'gray' };
+    if (hub.failed) return { t: '连不上小bot', d: '要看一下设置', i: PH_G.wifi(true), c: 'gray' };
+    if (hub.offline) return hub.local ? { t: 'DSH 没在跑', d: '等它起来', i: PH_G.wifi(true), c: 'gray' }
+      : { t: '连不上 DSH', d: String(hub.host || ''), i: PH_G.wifi(true), c: 'gray' };
+    if (!hub.connected) return { t: '正在连 DSH', d: '', i: PH_G.wifi(false), c: 'gray' };
+    return { t: 'DSH 在跑', d: hub.local ? '这台 Mac' : String(hub.host || ''), i: PH_G.wifi(false), c: 'net' };
+  }
+  if (k === 'quota') {
+    const q = v.quota;
+    if (!q) return null;
+    const at = Number.isFinite(q.h) && q.h > 0 ? v.now + q.h * 3600e3 : NaN;
+    const ok = Number.isFinite(at);
+    if (q.kind === 'weekly') return { t: `本周额度只剩 ${q.n}%`, d: ok ? `周${WEEK[new Date(at).getDay()]}重置` : '', i: PH_G.bat(q.n), c: 'low' };
+    if (q.kind === 'monthly') { const d = new Date(at); return { t: `本月额度只剩 ${q.n}%`, d: ok ? `${d.getMonth() + 1}月${d.getDate()}日重置` : '', i: PH_G.bat(q.n), c: 'low' }; }
+    if (q.red) return { t: `额度只剩 ${q.n}%`, d: q.kind === 'session' && ok ? `约 ${phHm(at)} 重置` : '', i: PH_G.bat(q.n), c: 'low' };
+    return { t: `额度还剩 ${q.n}%`, d: q.kind === 'session' ? '5 小时内' : '', i: PH_G.bat(q.n), c: 'bat' };
+  }
+  return null;
+}
+function phShowTip(k, el) {
+  const tip = $('ph-tip'), d = PH.framed ? phTipData(k) : null;
+  if (el) PH.tipEl = el;
+  el = PH.tipEl;
+  if (!d || !el) { phHideTip(); return; }
+  const again = tip.classList.contains('on') && PH.tip === k;
+  PH.tip = k;
+  tip.className = again ? 'on' : '';
+  tip.innerHTML = `<span class="ic t-${d.c}">${d.i}</span><span class="tx"><span class="t"></span>${d.d ? '<span class="d"></span>' : ''}</span>`;
+  tip.querySelector('.t').textContent = d.t;
+  if (d.d) tip.querySelector('.d').textContent = d.d;
+  tip.style.setProperty('--tint-pill', PH_TINT[d.c] || '#fff');
+  // 胶囊从点的那个图标那里往下长：右边的图标右边对齐，左边那个左边对齐；不超出屏幕
+  const W = window.innerWidth, r = el.getBoundingClientRect(), right = k !== 'lead';
+  tip.classList.toggle('from-right', right);
+  // 右边的往左长、最多长到屏幕左边 14；左边那个往右长、最多到屏幕右边 14（字太长的省略）
+  const edge = Math.min(W - 12, r.right + 8), from = Math.max(14, r.left - 6);
+  tip.style.maxWidth = (right ? edge - 14 : W - 14 - from) + 'px';
+  const w = tip.offsetWidth;
+  const left = right ? Math.max(14, edge - w) : from;
+  tip.style.left = left + 'px';
+  tip.style.top = '42px';
+  tip.style.setProperty('--ox', right ? 'right' : 'left');
+  for (const x of document.querySelectorAll('#ph-sbar .ph-it.open')) x.classList.remove('open');
+  el.classList.add('open');
+  if (!again) { void tip.offsetWidth; tip.classList.add('on'); }
+  clearTimeout(PH.tipTimer);
+  PH.tipTimer = setTimeout(phHideTip, 3000);
+}
+function phHideTip() {
+  clearTimeout(PH.tipTimer);
+  const tip = $('ph-tip');
+  if (tip) tip.classList.remove('on');
+  for (const x of document.querySelectorAll('#ph-sbar .ph-it.open')) x.classList.remove('open');
+  PH.tip = null;
+}
+
+// ---- 往上翻：右下角「↓ 最新」；状态栏正中间写着看的这一段是哪天（今天的写钟点）
+/** 中间写什么：从长到短几种写法（状态栏窄、左边的提醒长时挑放得下的） */
+function phWhenLabels(t) {
+  const d = new Date(t), now = Date.now();
+  if (phDay(t, now) === 0) return ['今天 ' + pad(d.getHours()) + ':' + pad(d.getMinutes()), '今天'];
+  const md = `${d.getMonth() + 1}月${d.getDate()}日`, wk = ` 周${WEEK[d.getDay()]}`;
+  return d.getFullYear() === new Date(now).getFullYear() ? [md + wk, md] : [`${d.getFullYear()}年${md}${wk}`, `${d.getFullYear()}年${md}`, md];
+}
+function phWhenLabel(t) { return phWhenLabels(t)[0]; }
+/** 挑第一个不碰左边提醒、右边图标的写法；最短的也碰到提醒，就让提醒先让开（ph-dated，只在往上翻着时） */
+function phFitWhen(el, labels) {
+  const cl = phRoot.classList, lead = document.querySelector('#ph-sbar .ph-lead'), icons = document.querySelector('#ph-sbar .ph-icons');
+  const key = [labels.join('/'), window.innerWidth, ...['ph-down', 'ph-think', 'ph-none', 'ph-framed'].map(c => cl.contains(c) ? 1 : 0),
+    lead ? lead.textContent : ''].join('|');
+  if (key === PH.whenKey) return;
+  PH.whenKey = key;
+  cl.remove('ph-dated');
+  const lr = lead && getComputedStyle(lead).visibility !== 'hidden' ? lead.getBoundingClientRect() : null;
+  const leadR = lr && lr.width ? lr.right : -Infinity, iconL = icons ? icons.getBoundingClientRect().left : Infinity;
+  const fits = l => { const r = el.getBoundingClientRect(); return r.left >= l + 4 && r.right <= iconL - 4; };
+  for (const s of labels) { el.textContent = s; if (fits(leadR)) return; }
+  cl.add('ph-dated');
+  for (const s of labels) { el.textContent = s; if (fits(-Infinity)) return; }
+}
+function phScrolled() {
+  if (!CAPS.phone) return;
+  phRoot.classList.toggle('ph-up', wx.scrollHeight - wx.scrollTop - wx.clientHeight > 80);
+  const y = wx.scrollTop + 54;
+  let cur = null;
+  for (const c of wx.querySelectorAll('.chip[data-t]')) { if (c.offsetTop <= y) cur = c; else break; }
+  const t = cur ? Number(cur.dataset.t) : NaN, el = $('ph-when');
+  el.classList.toggle('has', Number.isFinite(t));
+  if (Number.isFinite(t) && phRoot.classList.contains('ph-up')) { phFitWhen(el, phWhenLabels(t)); return; }
+  const s = Number.isFinite(t) ? phWhenLabel(t) : '';
+  if (el.textContent !== s) el.textContent = s;
+  PH.whenKey = '';
+  phRoot.classList.remove('ph-dated');
+}
+
+// ---- 搜索：在草稿那里（草稿先收起来，里面有字就缩成上面那一小条），搜到的在原处标出来；
+//      最新的那条先亮，回车或 ↑ 往前一条，↓ 往后；× 停在搜到的地方，点那一小条回到最新、接着写草稿
+function phClearMarks() {
+  const parents = new Set();
+  for (const mk of wx.querySelectorAll('mark')) { parents.add(mk.parentNode); mk.replaceWith(document.createTextNode(mk.textContent)); }
+  for (const p of parents) if (p && p.normalize) p.normalize();
+  for (const r of wx.querySelectorAll('.row.cur')) r.classList.remove('cur');
+}
+/** 一块里的字：搜的词标黄（来源那行小字、文件大小和类型不标）。字被标点、中英文之间的空、折行拆成了好几段（phText 的 span），
+    连起来找，找到的在各段里分别标 */
+function phMarkIn(root, re) {
+  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: n => n.parentElement && n.parentElement.closest('.src, .size, .ic, mark') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+  const nodes = [], starts = [];
+  let all = '';
+  while (walk.nextNode()) { nodes.push(walk.currentNode); starts.push(all.length); all += walk.currentNode.nodeValue; }
+  const hits = [];
+  re.lastIndex = 0;
+  let m;
+  while ((m = re.exec(all))) {
+    if (!m[0]) { re.lastIndex++; continue; }
+    hits.push([m.index, m.index + m[0].length]);
+  }
+  for (let i = nodes.length - 1; i >= 0 && hits.length; i--) {
+    const n = nodes[i], s = n.nodeValue, a = starts[i], z = a + s.length;
+    const mine = hits.filter(h => h[0] < z && h[1] > a);
+    if (!mine.length) continue;
+    const frag = document.createDocumentFragment();
+    let k = 0;
+    for (const [h0, h1] of mine) {
+      const x0 = Math.max(h0, a) - a, x1 = Math.min(h1, z) - a;
+      if (x0 > k) frag.append(s.slice(k, x0));
+      const mk = document.createElement('mark');
+      mk.textContent = s.slice(x0, x1);
+      frag.append(mk);
+      k = x1;
+    }
+    if (k < s.length) frag.append(s.slice(k));
+    n.replaceWith(frag);
+  }
+}
+function phMarks() {
+  phClearMarks();
+  if (!PH.searching || !PH.hits.length) return;
+  const ws = words(PH.q);
+  if (!ws.length) return;
+  const re = new RegExp(ws.map(reEsc).join('|'), 'gi');
+  const ids = new Set(PH.hits.map(m => m.id));
+  for (const row of wx.querySelectorAll('.row[data-id]')) {
+    if (!ids.has(Number(row.dataset.id))) continue;
+    for (const el of row.querySelectorAll('.b, .quote')) phMarkIn(el, re);
+  }
+  const cur = PH.hits[PH.cur];
+  const el = cur ? wx.querySelector(`.row[data-id="${cur.id}"]`) : null;
+  if (el) el.classList.add('cur');
+}
+/** 放到看得见的那一块正中间（顶上那条状态栏不算） */
+function phCenter(el, smooth) {
+  const top = el.offsetTop + el.offsetHeight / 2 - (50 + wx.clientHeight) / 2;
+  wx.scrollTo({ top: Math.max(0, top), behavior: smooth ? PH_SMOOTH : 'auto' });
+}
+function phCount() {
+  const n = PH.hits.length, c = $('ph-count');
+  if (!PH.q) c.textContent = '';
+  else if (n) c.textContent = `${PH.cur + 1}/${n}${PH.total > n ? '+' : ''}`;
+}
+function phShowHit() {
+  phCount();
+  phMarks();
+  const m = PH.hits[PH.cur];
+  if (!m) return;
+  const el = wx.querySelector(`.row[data-id="${m.id}"]`);
+  if (el) phCenter(el, true);
+  else if (bridge) { PH.jumps.set(m.id, Date.now()); bridge.postMessage({ type: 'jump', id: m.id }); }   // 还没载进来：应用往前载到它，再 clawbotFocus
+}
+function phStep(d) {
+  const n = PH.hits.length;
+  if (!n) return;
+  PH.cur = (PH.cur + d + n) % n;
+  phShowHit();
+}
+function phResults(r) {
+  if (r && r.mode === 'semantic') { phSemResults(r); return; }   // 按意思：不在原处标，盖一层结果
+  if (!PH.searching || !r || r.q !== PH.q) return;     // 已经换了词
+  const c = $('ph-count');
+  if (!r.ok) { PH.hits = []; PH.cur = -1; phMarks(); c.textContent = '没搜成'; return; }
+  const list = (Array.isArray(r.results) ? r.results : []).filter(m => m && typeof m.id === 'number').sort((a, b) => a.id - b.id);
+  PH.hits = list;
+  PH.total = typeof r.total === 'number' ? r.total : list.length;
+  PH.cur = list.length - 1;                             // 最新的那条先亮
+  if (!list.length) { phMarks(); c.textContent = '没有'; return; }
+  phShowHit();
+}
+function phQuery() {
+  clearTimeout(PH.qTimer);
+  if (PHS.mode === 'semantic') {   // 按意思：打字不搜（要调嵌入接口），回车才搜；框空了就收起结果
+    if (!$('ph-q').value.trim()) { PHS.q = ''; phResClose(); }
+    return;
+  }
+  PH.q = $('ph-q').value.trim();
+  PH.hits = []; PH.cur = -1; PH.total = 0;
+  phClearMarks();
+  $('ph-count').textContent = PH.q ? '…' : '';
+  if (!PH.q) return;
+  const q = PH.q;
+  PH.qTimer = setTimeout(() => {
+    if (bridge) bridge.postMessage({ type: 'query', q, mode: 'keyword' });
+    else {   // 在浏览器里直接打开（没有应用）：在样例里搜
+      const ws = words(q.toLowerCase());
+      const hits = sample.filter(m => ws.every(w => kindText(m).toLowerCase().includes(w)));
+      phResults({ q, ok: true, results: hits, total: hits.length });
+    }
+  }, 250);
+}
+function phSearchOn(draft, quote, shots) {
+  // 「回到草稿」那一小条：引用（前几个字）、草稿里的字、几张截图；都没有就不要那一小条
+  const q = String(quote == null ? '' : quote).replace(/\s+/g, ' ').trim(), n = Number(shots) > 0 ? Math.floor(Number(shots)) : 0;
+  const d = [(q ? '「' + q.slice(0, 12) + (q.length > 12 ? '…' : '') + '」' : '') + String(draft == null ? '' : draft).replace(/\s+/g, ' ').trim(),
+    n ? `${n} 张截图` : ''].filter(Boolean).join(' · ');
+  $('ph-chip').querySelector('span').textContent = d;
+  phHideTip();
+  keepChat(() => {
+    phRoot.classList.toggle('ph-hasdraft', !!d);
+    phRoot.style.setProperty('--ph-chip', d ? '34px' : '0px');
+    phRoot.classList.add('ph-searching');
+  });
+  if (!PH.searching) {
+    PH.searching = true;
+    $('ph-q').value = '';
+    PH.q = ''; PH.hits = []; PH.cur = -1;
+    phClearMarks();
+    $('ph-count').textContent = '';
+    phSemReset();   // 按字 / 按意思照上次的
+  }
+  phScrolled();
+  setTimeout(() => { if (PH.searching) $('ph-q').focus(); }, 60);
+}
+/** 不搜了。land：'here' 停在搜到的地方（往上翻着就有「↓ 最新」），'latest' 滑回最新；tell：告诉应用（页面这边关的） */
+function phSearchOff(land, tell) {
+  if (!PH.searching) return;
+  PH.searching = false;
+  clearTimeout(PH.qTimer);
+  PH.q = ''; PH.hits = []; PH.cur = -1;
+  phClearMarks();
+  phSemReset();
+  $('ph-q').blur();
+  keepChat(() => {
+    phRoot.classList.remove('ph-searching', 'ph-hasdraft');
+    phRoot.style.setProperty('--ph-chip', '0px');
+  });
+  if (land === 'latest') wx.scrollTo({ top: wx.scrollHeight, behavior: PH_SMOOTH });
+  phScrolled();
+  if (tell && bridge) bridge.postMessage({ type: 'search', on: false, land });
+}
+window.clawbotPhoneSearch = o => { if (o && o.on) phSearchOn(o.draft, o.quote, o.shots); else phSearchOff(o && o.land === 'latest' ? 'latest' : 'here', false); };
+
+// ---- 按意思搜（手机里也能按意思找，照旧窗口那样显示，照片和文字都找得到）。
+//   搜索框里「按字 / 按意思」（小bot 配了嵌入接口才有）；按意思时回车才搜（要调嵌入接口，等一两秒），
+//   结果盖在聊天上面（#ph-res，和窗口里一样：最像的照片一块，下面意思最接近的几条），点一条就收起、跳过去（放中间闪一下）；
+//   点回搜索框再打开。按字照旧：边打边搜，在原处标黄、一条一条跳
+// 页面发给应用：query{q, mode}（mode 'keyword' / 'semantic'，没带当 keyword）
+const PHS = { mode: 'keyword', q: '' };
+function phMode(m) {
+  PHS.mode = m === 'semantic' && SEMANTIC ? 'semantic' : 'keyword';
+  $('ph-mk').classList.toggle('on', PHS.mode === 'keyword');
+  $('ph-ms').classList.toggle('on', PHS.mode === 'semantic');
+  phRoot.classList.toggle('ph-sem', PHS.mode === 'semantic');
+  $('ph-q').placeholder = PHS.mode === 'semantic' ? '说说想找什么，按回车' : '搜聊天记录';
+}
+function phResOpen() { phHideTip(); phRoot.classList.add('ph-resopen'); }
+function phResClose() { phRoot.classList.remove('ph-resopen'); }
+/** 结果那一层换成 html；open 为假时只放好不打开（点回搜索框时再打开） */
+function phResShow(html, open = true) {
+  const p = $('ph-res');
+  p.innerHTML = html;
+  p.scrollTop = 0;
+  if (open) phResOpen();
+  const c = $('ph-rclose');
+  if (c) c.addEventListener('click', phResClose);
+}
+/** 开搜、不搜了：按意思搜到的清掉（按字 / 按意思照上次的） */
+function phSemReset() {
+  PHS.q = '';
+  phResClose();
+  $('ph-res').innerHTML = '';
+  phMode(PHS.mode);
+}
+function phSemSearch() {
+  const q = $('ph-q').value.trim();
+  if (!q) { PHS.q = ''; phResClose(); return; }
+  PHS.q = q;
+  phResShow('<div class="rhead"><span>正在按意思找…</span></div>');
+  if (bridge) bridge.postMessage({ type: 'query', q, mode: 'semantic' });
+  else phSemResults({ q, mode: 'semantic', ok: false, status: 409 });   // 浏览器里直接打开：没有小bot，说一句
+}
+function phSemResults(r) {
+  if (!PH.searching || PHS.mode !== 'semantic' || r.q !== PHS.q) return;   // 已经换了词、换成按字，或者不搜了
+  // 等着的时候按了 Esc 回到聊天（那一层收起了）：放好，不再盖到聊天上；点回搜索框再打开
+  phResShow(resultsHTML(r, 'ph-rclose'), phRoot.classList.contains('ph-resopen'));
+}
+/** 换按字 / 按意思：框里有字就照新的办法再搜一次 */
+function phSetMode(m) {
+  const q = $('ph-q');
+  phMode(m);
+  phResClose();
+  if (PHS.mode === 'semantic') {
+    clearTimeout(PH.qTimer);
+    PH.q = ''; PH.hits = []; PH.cur = -1; PH.total = 0;
+    phClearMarks();
+    $('ph-count').textContent = '';
+    if (q.value.trim()) phSemSearch();
+  } else {
+    PHS.q = '';
+    $('ph-res').innerHTML = '';
+    phQuery();
+  }
+  q.focus();
+}
+if (CAPS.phone) {
+  $('ph-mk').addEventListener('click', () => phSetMode('keyword'));
+  $('ph-ms').addEventListener('click', () => phSetMode('semantic'));
+  // 点回搜索框：上次按意思搜到的还在就再打开（在框里按 Esc 收起的，光标还在框里，再点只有 click、没有 focus）
+  const phResBack = () => {
+    if (PHS.mode === 'semantic' && PHS.q && $('ph-q').value.trim() === PHS.q && $('ph-res').innerHTML) phResOpen();
+  };
+  $('ph-q').addEventListener('focus', phResBack);
+  $('ph-q').addEventListener('click', phResBack);
+  $('ph-res').addEventListener('click', e => {
+    const hit = e.target.closest && e.target.closest('.hit, .ps');
+    if (!hit) return;
+    const id = Number(hit.dataset.id);
+    phResClose();
+    if (wx.querySelector(`.row[data-id="${id}"]`)) phoneFocus(id);
+    else if (bridge) bridge.postMessage({ type: 'jump', id });   // 还没载进来：应用往前载到它，再 clawbotFocus
+  });
+  // 小图取不到：拿掉（那块照片一张都不剩就整块拿掉）。图片的 error 不冒泡，在捕获阶段接
+  $('ph-res').addEventListener('error', e => {
+    const img = e.target;
+    if (!img || !img.classList || !(img.classList.contains('ps') || img.classList.contains('pic-s'))) return;
+    const block = img.closest('.rphotos');
+    img.remove();
+    if (block && !block.querySelector('img')) block.remove();
+  }, true);
+  // 应用说配没配按意思搜（clawbotSetSemantic）：没配了就回到按字，框里有字照按字再搜
+  window.clawbotPhoneSemantic = () => {
+    const was = PHS.mode;
+    phMode(was);
+    if (was === 'semantic' && PHS.mode !== 'semantic') {
+      PHS.q = ''; phResClose(); $('ph-res').innerHTML = '';
+      if (PH.searching) phQuery();
+    }
+  };
+  phMode(PHS.mode);
+}
+
+/** 应用画完一次聊天（来了新消息、往前载了一页…）：搜到的重新标上，状态栏中间的日期跟着 */
+function phoneRendered() {
+  if (PH.searching && PH.hits.length) phMarks();
+  phScrolled();
+}
+
+// ---- 手机里的气泡和桌宠头顶那摞对话一模一样（换成手机时对话的位置不跳，转换得丝滑）：
+//      应用把头顶那摞的气泡拍成照片，从头顶飞到手机里同一条的位置，收起时飞回去。所以同一条在两边得是同一个样子：
+//      写法照应用里气泡的摘要（语音写成「[语音] …」），底下的小字和应用里气泡下面那行一样
+//      （主动发的写「提醒」…，微信上的写「微信」，另一台电脑上说的写「Windows」，这台电脑上说的不写），大小见 CSS 的 html.phone .b。
+//      手机不为了落得准少东西：文件两边都画成一样的卡片（fileHTML，和应用里的文件卡片一样）；
+//      语音多长、没有转写，照片叫什么，放在鼠标停上去的说明里（气泡还是头顶那个样子）
+function phWhere(m) {
+  if (ORIGIN[m.origin]) return ORIGIN[m.origin];
+  if (m.ch === 'wechat') return '微信';
+  if (m.ch === 'desktop' && m.dev && m.dev !== CAPS.device) return DEVICE[m.dev] || m.dev;
+  return '';
+}
+function phBody(m, who) {
+  const where = phWhere(m), src = where ? `<span class="src">${esc(where)}</span>` : '';
+  if (m.kind === 'photo') {
+    const name = m.file && m.file.name;
+    const pic = m.media ? `<img class="pic${PH_LOADED.has(String(m.id)) ? ' ld' : ''}" src="${mediaURL('thumb', m.id)}" data-id="${m.id}" alt="图片" loading="lazy">` : '<div class="photo-img"></div>';
+    return `<div class="b ${who} photo"${name ? ` title="${esc(name)}"` : ''}>${pic}${src}</div>`;
+  }
+  if (m.kind === 'file') return fileHTML(m, who, where);
+  const t = m.kind === 'voice' ? '[语音] ' + (m.text || '') : (m.text || '');
+  const tip = m.kind === 'voice' ? ` title="${esc('语音 ' + (m.dur || 1) + '″' + (m.text ? '' : ' · 没有转写'))}"` : '';
+  // 应用给了这条在头顶怎么折行（同一段字），也量了标点多宽（不然照不了，字会撑出气泡）：照着折、照着宽。
+  // 别的（更早的）网页自己排：几千条都拆开来排太慢，手机一打开就重画，对话气泡等不及落点。
+  // 有制表符的也网页自己排：TextKit 每 28 点一格，WebKit 正好落在格子上时还要再跳一格（tab-size 照不了，一行能差几十点、撑出气泡）
+  const tk = PH_TK[m.id], lined = PH_PUNCT && tk && tk.t === t && !t.includes('\t') ? tk : null;
+  return `<div class="b ${who}${lined ? ' tk' : ''}"${lined ? ` data-tw="${lined.w}"` : ''}${tip}>${lined ? phText(t, lined) : esc(t)}${src}</div>`;
+}
+/** 中文标点、引号照桌宠那边（Mac 的 TextKit）的宽度排：每个标点在两个字中间、一段开头、一段末尾、一段就它一个、
+    前后挨着数字字母、挨着空格时、折行处各占多宽，两个挨着时再省多少；中文挨着英文、数字时空多少，
+    应用量好了放在 CAPS.punct（各版本 macOS 不一样）。
+    网页自己的标点不挤（各自多宽量一次），差多少用字距补：左括号、左引号补在字前面（字在右半边），别的补在字后面，
+    两个挨着省的放在两个中间；中文和英文之间空的补在前一个字后面 */
+const PH_PUNCT = CAPS.phone && CAPS.punct && CAPS.punct.w ? CAPS.punct : null;
+const PH_AS = PH_PUNCT && PH_PUNCT.as && PH_PUNCT.as.b ? PH_PUNCT.as : null;
+const PH_OPENING = new Set(Array.from('「『（【《〈〔｛“‘'));
+// 算中文那一边的字（汉字、假名、全角的数字字母）；别的文字里算英文那一边的字母（é、α、я）
+const PH_HAN = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff10-\uff19\uff21-\uff3a\uff41-\uff5a]|[\u{20000}-\u{3ffff}]/u;
+const PH_LATIN = /[\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff]/;
+/** 应用给的最近那些条在头顶怎么折行：编号 → { t 原文, b 折到下一行的地方（UTF-16 位置）, w 最宽那一行 } */
+let PH_TK = {};
+/** 文件卡片：编号 → { t 名字, b 名字在哪折行, cw 整张卡片多宽, x 每段字从哪画起, d 大小那行截短了的 }（应用量好的） */
+let PH_FK = {};
+/** 已经显示出来的照片（编号）：底换成白的（透明的图也和头顶一样），重画时直接是白底，不先闪一下图标 */
+const PH_LOADED = new Set();
+if (CAPS.phone) wx.addEventListener('load', e => {
+  const img = e.target;
+  if (img && img.classList && img.classList.contains('pic')) { img.classList.add('ld'); PH_LOADED.add(img.dataset.id); }
+}, true);
+const PH_NAT = new Map();
+/** 网页自己排这个标点多宽（气泡里的字，量一次记着） */
+function phNatural(c) {
+  let v = PH_NAT.get(c);
+  if (v != null) return v;
+  const b = document.createElement('div');
+  b.className = 'b bot';
+  b.style.cssText = 'position:absolute;left:-9999px;top:0;visibility:hidden;width:auto;max-width:none;white-space:pre';
+  b.textContent = c;
+  wx.appendChild(b);
+  const rg = document.createRange();
+  rg.selectNodeContents(b);
+  v = rg.getBoundingClientRect().width;
+  b.remove();
+  PH_NAT.set(c, v);
+  return v;
+}
+const phAlnum = c => !!c && /^[A-Za-z0-9]$/.test(c);
+/** x 后面紧跟着 y：TextKit 在中间空多少（中文挨着英文、数字；日、月挨着数字只空一点，了这类不空，应用量好了） */
+function phGap(x, y) {
+  const A = PH_AS;
+  if (!A || !x || !y) return 0;
+  const near = (c, set) => c.length === 1 && c.charCodeAt(0) < 128 ? set.includes(c) : !!A.u && PH_LATIN.test(c);
+  if (PH_HAN.test(x) && near(y, A.l)) { const g = A.o[x] || A.b; return /[0-9]/.test(y) ? g[0] : g[2]; }
+  if (PH_HAN.test(y) && near(x, A.r)) { const g = A.o[y] || A.b; return /[0-9]/.test(x) ? g[1] : g[3]; }
+  return 0;
+}
+/** 气泡里的字。tk：应用给的这条在头顶怎么折行，照着折（折行处的标点照 TextKit 折行时的宽度，行尾不空中英文之间的那一点）。
+    换行之外，\r、行分隔符、段分隔符 TextKit 也另起一行（\r\n 算一个）：一律写成换行，那里网页不再自己多折一下；
+    末尾是换行时 TextKit 下面还排一行空的，补上（.pe） */
+function phText(t, tk) {
+  if (!PH_PUNCT) return esc(t);
+  const W = PH_PUNCT.w, PR = PH_PUNCT.pair || {}, cuts = tk ? new Set(tk.b) : null;
+  const parts = String(t).split(/(\r\n|[\n\r\u2028\u2029])/);       // 一段、分隔符、一段……
+  let at = 0;                                    // 这一段从原文第几个 UTF-16 开始
+  const paras = [];
+  for (let j = 0; j < parts.length; j += 2) {
+    const p = parts[j];
+    const c = Array.from(p), n = c.length, brk = new Array(n + 1).fill(false);    // brk[i]：第 i 个字折到下一行开头
+    if (cuts) for (let i = 0, k = at; i < n; k += c[i].length, i++) if (i > 0 && cuts.has(k)) brk[i] = true;
+    at += p.length + (parts[j + 1] || '').length;
+    let out = '', run = '';
+    for (let i = 0; i < n; i++) {
+      const x = c[i], m = W[x], prev = c[i - 1], next = c[i + 1];
+      const first = i === 0 || brk[i], last = i === n - 1 || brk[i + 1];        // 在一行的开头、末尾（折行的也算）
+      if (brk[i]) { out += esc(run) + '<span class="lb"></span>'; run = ''; }
+      if (!m) {
+        const g = last ? 0 : phGap(x, next);
+        if (g < 0.01) { run += x; continue; }
+        out += esc(run) + `<span class="pk" style="letter-spacing:${g.toFixed(2)}px">${esc(x)}</span>`;
+        run = '';
+        continue;
+      }
+      const [mid, st, en, one, ap, an, ab, sp, sn] = m, wrapped = m.length > 10;
+      let w = n === 1 ? one : i === 0 ? st : i === n - 1 ? en : wrapped && brk[i] ? m[10] : wrapped && brk[i + 1] ? m[9] : mid;
+      const pa = !first && phAlnum(prev), na = !last && phAlnum(next);
+      if (pa || na) w += (pa && na ? ab : pa ? ap : an) - mid;
+      if (!first && prev === ' ') w += sp - mid;
+      if (!last && next === ' ') w += sn - mid;
+      const own = w - phNatural(x), pair = (!last && PR[x] && PR[x][next]) || 0;
+      let ml = 0, ls = pair;
+      if (PH_OPENING.has(x)) ml = own; else if (x === '·') { ml = own / 2; ls += own / 2; } else ls += own;
+      const css = (Math.abs(ml) >= 0.01 ? `margin-left:${ml.toFixed(2)}px;` : '') + (Math.abs(ls) >= 0.01 ? `letter-spacing:${ls.toFixed(2)}px` : '');
+      out += esc(run) + (css ? `<span class="pk" style="${css}">${esc(x)}</span>` : esc(x));
+      run = '';
+    }
+    paras.push(out + esc(run));
+  }
+  return paras.join('\n') + (paras.length > 1 && !parts[parts.length - 1] ? '<span class="pe"></span>' : '');
+}
+/** 文件卡片的名字照头顶一段一段摆（fk.x：每段从原文第几个 UTF-16 起、离那一行的头多远，1/64 点）：每段放进一个 inline-block，
+    宽到下一段起头的地方，每行第一段前面空出它离行头的那一点（可以是负的：半个宽的括号）。复制、搜索标字照常（字还是连着的） */
+function phPlaced(fk) {
+  const t = String(fk.t), x = fk.x, cuts = new Set(fk.b);
+  let out = '';
+  for (let i = 0; i < x.length; i += 2) {
+    const from = x[i], to = i + 2 < x.length ? x[i + 2] : t.length, at = x[i + 1] / 64;
+    const first = i === 0 || cuts.has(from), last = i + 2 >= x.length || cuts.has(to);
+    if (first && i > 0) out += '<span class="lb"></span>';
+    let css = first && at ? `margin-left:${at}px;` : '';
+    if (!last) { const w = x[i + 3] / 64 - at; css += w >= 0 ? `width:${w}px` : `width:0;margin-right:${w}px`; }
+    out += `<span class="sg"${css ? ` style="${css}"` : ''}>${esc(t.slice(from, to))}</span>`;
+  }
+  return out;
+}
+/** 照头顶折行的那些条（.b.tk）收窄到头顶那边的宽：桌宠那边是「最宽那一行 + 2 + 两边各 12」，底下有小字时至少给小字留它那么宽
+    （不小于 24，和应用里的气泡一样）。最宽那一行是应用量的（data-tw），小字多宽量一次记着：只写不读，不多排一遍版。
+    别的（更早的）网页自己排，折了行就撑满 238 */
+function phFit() {
+  for (const b of wx.querySelectorAll('.b.tk')) {
+    const src = b.querySelector('.src'), text = Number(b.dataset.tw) || 0;
+    b.style.width = Math.max(text + 2, src ? phSrcWidth(src.textContent) : 0) + 24 + 'px';
+  }
+}
+const PH_SRC = new Map();
+/** 底下那行小字留多宽：小字本身的宽（取整），至少 24 */
+function phSrcWidth(s) {
+  let v = PH_SRC.get(s);
+  if (v != null) return v;
+  const b = document.createElement('div');
+  b.className = 'b bot';
+  b.style.cssText = 'position:absolute;left:-9999px;top:0;visibility:hidden;width:auto;max-width:none';
+  b.innerHTML = `<span class="src">${esc(s)}</span>`;
+  wx.appendChild(b);
+  const rg = document.createRange();
+  rg.selectNodeContents(b.firstChild);
+  v = Math.max(24, Math.ceil(rg.getBoundingClientRect().width - 0.01));
+  b.remove();
+  PH_SRC.set(s, v);
+  return v;
+}
+
+// 应用调这两个：
+//   clawbotPhoneRects(keys, hold)   这几条的气泡在页面里的位置 { 键: { x, y, w, h, visible } }（视口坐标、y 朝下；
+//       visible：整个在聊天那一列看得见的地方，顶上状态栏那条不算）。键：m<编号>（那一条），typing（三个点）。
+//       hold 为真时顺便把这几条藏起来（应用的照片要飞过来）
+//   clawbotPhoneHold(keys)          藏着的换成这几条（[] 是都露出来）；重画以后照样藏着
+const PH_HOLD = new Set();
+function phBubble(key) {
+  if (key === 'typing') { const t = wx.querySelector('.b.tp'); return t; }
+  const m = /^m(-?\d+)$/.exec(key);
+  return m ? wx.querySelector(`.row[data-id="${m[1]}"] .b`) : null;
+}
+function phHoldRows() {
+  for (const r of wx.querySelectorAll('.row.ph-held')) r.classList.remove('ph-held');
+  for (const k of PH_HOLD) { const b = phBubble(k), r = b && b.closest('.row'); if (r) r.classList.add('ph-held'); }
+}
+window.clawbotPhoneHold = keys => {
+  PH_HOLD.clear();
+  for (const k of keys || []) PH_HOLD.add(String(k));
+  phHoldRows();
+  return PH_HOLD.size;
+};
+window.clawbotPhoneRects = (keys, hold) => {
+  if (hold) window.clawbotPhoneHold(keys);
+  const w = wx.getBoundingClientRect(), top = w.top + 50, out = {};
+  for (const k of keys || []) {
+    const b = phBubble(String(k));
+    if (!b) continue;
+    const r = b.getBoundingClientRect();
+    out[k] = { x: r.left, y: r.top, w: r.width, h: r.height,
+      visible: r.top >= top - 0.5 && r.bottom <= w.bottom + 0.5 && r.left >= w.left - 0.5 && r.right <= w.right + 0.5 };
+  }
+  return out;
+};
+/** 跳到一条：搜到的那条加一圈、滑过去；别的（点引用、点桌宠那边的气泡）照窗口里那样放中间闪一下 */
+function phoneFocus(id) {
+  const hit = PH.searching && PH.hits[PH.cur] && PH.hits[PH.cur].id === id;
+  // 搜索时让应用往前载的那条（phShowHit）：载到时已经不搜了、或者换到了别的一条，就别再滑过去
+  const asked = PH.jumps.get(id);
+  if (asked != null) { PH.jumps.delete(id); if (!hit && Date.now() - asked < 60e3) return; }
+  const el = wx.querySelector(`.row[data-id="${id}"]`);
+  if (!el) return;
+  if (PH.searching) phMarks();
+  phCenter(el, true);
+  if (!hit) {
+    FLASH = { id, until: Date.now() + 2200 };
+    el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash');
+  }
+}
+/** 引用一条：交给桌宠的草稿（正在搜就先收起搜索、回到最新，应用那边把草稿放回来） */
+function phoneQuote(id) {
+  for (const r of wx.querySelectorAll('.row.act-on')) r.classList.remove('act-on');
+  phSearchOff('latest', false);
+  if (bridge) bridge.postMessage({ type: 'quote', id });
+}
+window.clawbotPhoneEscape = () => {
+  if (PH.tip) { phHideTip(); return true; }
+  if ($('lightbox').classList.contains('open')) { closeLightbox(); return true; }
+  if (phRoot.classList.contains('ph-resopen')) { phResClose(); return true; }   // 按意思搜到的那一层先收
+  if (PH.searching) { phSearchOff('here', true); return true; }
+  return false;
+};
+/** 收起大图（看大图时右键「引用这一条」：回到聊天，草稿那边接着说；不然 Esc 先拿掉的是引用） */
+window.clawbotPhoneCloseBig = () => { if ($('lightbox').classList.contains('open')) closeLightbox(); };
+
+if (CAPS.phone) {
+  wx.addEventListener('scroll', phScrolled, { passive: true });
+  $('ph-latest').addEventListener('click', () => wx.scrollTo({ top: wx.scrollHeight, behavior: PH_SMOOTH }));
+  for (const el of document.querySelectorAll('#ph-sbar [data-tip]')) {
+    el.addEventListener('click', e => {
+      e.stopPropagation();
+      if (PH.tip === el.dataset.tip) phHideTip(); else phShowTip(el.dataset.tip, el);
+    });
+  }
+  $('ph-tip').addEventListener('click', phHideTip);
+  document.addEventListener('pointerdown', e => { if (PH.tip && !(e.target.closest && e.target.closest('#ph-sbar'))) phHideTip(); }, true);
+  const pq = $('ph-q');
+  pq.addEventListener('input', e => { if (!e.isComposing) phQuery(); });
+  pq.addEventListener('compositionend', phQuery);
+  pq.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (PHS.mode === 'semantic') { if (e.key === 'Enter') { e.preventDefault(); phSemSearch(); } return; }   // 按意思：回车搜
+    if (e.key === 'Enter' || e.key === 'ArrowUp') { e.preventDefault(); phStep(-1); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); phStep(1); }
+  });
+  $('ph-up').addEventListener('click', () => phStep(-1));
+  $('ph-down').addEventListener('click', () => phStep(1));
+  $('ph-x').addEventListener('click', () => phSearchOff('here', true));
+  $('ph-chip').addEventListener('click', () => phSearchOff('latest', true));
+  // 手机里的键（正在搜时键盘在这一页上）：Esc 先收说明、大图，再收搜索；⌘F 回到搜索框。抢在窗口那一套前面
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !e.isComposing) {
+      if (window.clawbotPhoneEscape()) { e.preventDefault(); e.stopPropagation(); }
+    } else if ((e.metaKey || e.ctrlKey) && (e.key === 'f' || e.key === 'F')) {
+      e.preventDefault(); e.stopPropagation();
+      if (PH.searching) { pq.focus(); pq.select(); }
+    }
+  }, true);
+  // 选着的字告诉应用（草稿那边按 ⌘C 时拷它）；只说聊天里的，变了才说
+  document.addEventListener('selectionchange', () => {
+    clearTimeout(PH.selTimer);
+    PH.selTimer = setTimeout(() => {
+      const s = window.getSelection();
+      const t = s && !s.isCollapsed && s.rangeCount && wx.contains(s.getRangeAt(0).commonAncestorContainer) ? String(s) : '';
+      if (t === PH.sel) return;
+      PH.sel = t;
+      if (bridge) bridge.postMessage({ type: 'selection', text: t });
+    }, 80);
+  });
+  phDrawBar();
+}
+
+// 在浏览器里直接打开时（不在应用里），放几条样例看排版，搜索也在样例里搜
+function demoSearch(q) {
+  const ws = words(q.toLowerCase());
+  const hits = sample.filter(m => ws.every(w => kindText(m).toLowerCase().includes(w))).reverse();
+  window.clawbotSearchResults({ q, mode: MODE, ok: MODE === 'keyword', status: MODE === 'keyword' ? 200 : 409, results: hits, total: hits.length });
+}
+if (!bridge) {
+  const t = Date.now(), day = 864e5;
+  const add = (time, from, extra, ch) => sample.push({ id: sample.length + 1, kind: 'text', from, time, ch, ...extra });
+  add(t - 2 * day, 'me', { kind: 'voice', dur: 4, text: '今天的方案又改了一遍' }, 'wechat');
+  add(t - 2 * day + 30e3, 'bot', { text: '辛苦了，卡在哪一步了？明天我陪你一起捋一遍。' }, 'wechat');
+  add(t - day, 'bot', { kind: 'file', file: { name: '周报模板.docx', size: '24 KB' } }, 'wechat');
+  add(t - day + 60e3, 'me', { kind: 'photo' }, 'wechat');
+  add(t - day + 75e3, 'me', { text: '交了！', quote: '小bot：该交报告啦' }, 'wechat');
+  add(t - 14 * 60e3, 'me', { text: '到家啦' }, 'desktop');
+  add(t - 13 * 60e3, 'bot', { text: '今天辛苦啦，晚饭吃了吗？' }, 'desktop');
+  render(sample, true, true);
+}
+</script>
+</body>
+</html>

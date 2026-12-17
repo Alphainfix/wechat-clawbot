@@ -6,6 +6,8 @@ import path from "node:path";
 import { connect as connectUnix } from "node:net";
 import type WebSocket from "ws";
 
+import { closeChild, launchSpec, windowsCandidates } from "./launch.js";
+
 /**
  * `ws` is loaded on first socket connection, not at import time: this module
  * sits on the plugin's main load path, and a missing dependency there would
@@ -33,7 +35,8 @@ export class CodexRpcError extends Error {
 }
 
 export type CodexRpcOptions = {
-  command?: string;
+  /** The program, or how to find it: looked up again at every launch (Codex may be installed later). */
+  command?: string | (() => string);
   args?: string[];
   socketPath?: string;
   timeoutMs?: number;
@@ -45,6 +48,7 @@ export type CodexRpcOptions = {
 /** Also works when a desktop-launched DSH has a minimal PATH. */
 export function findCodexBinary(override?: string): string {
   if (override?.trim()) return override.trim();
+  if (process.platform === "win32") return windowsCandidates("codex", windowsCodexDirs())[0] ?? "codex.exe";
   const candidates = [
     ...(process.env.PATH ?? "").split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, "codex")),
     path.join(os.homedir(), ".local", "bin", "codex"),
@@ -57,6 +61,40 @@ export function findCodexBinary(override?: string): string {
     try { fs.accessSync(candidate, fs.constants.X_OK); return candidate; } catch { /* next */ }
   }
   return "codex";
+}
+
+/**
+ * Where Codex lives on Windows besides PATH: npm's global folder, the
+ * standalone installer, and the CLI the Codex desktop app copies for itself.
+ */
+function windowsCodexDirs(): string[] {
+  const home = os.homedir();
+  const local = process.env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");
+  const dirs = [
+    path.join(process.env.APPDATA ?? path.join(home, "AppData", "Roaming"), "npm"),
+    path.join(local, "Programs", "OpenAI", "Codex", "bin"),
+  ];
+  // The desktop app copies its CLI to bin\<content id>\ (an id, not a version; a .staging-…
+  // folder is a copy still in progress), and sometimes to bin\ itself, which can lack the helper
+  // programs. Newest copy first by when its codex.exe was written, then bin\.
+  const bundled = path.join(local, "OpenAI", "Codex", "bin");
+  const copies: Array<{ dir: string; written: number }> = [];
+  try {
+    for (const entry of fs.readdirSync(bundled, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      const dir = path.join(bundled, entry.name);
+      try {
+        copies.push({ dir, written: fs.statSync(path.join(dir, "codex.exe")).mtimeMs });
+      } catch {
+        // no codex.exe in it
+      }
+    }
+  } catch {
+    // no desktop app
+  }
+  copies.sort((a, b) => b.written - a.written);
+  dirs.push(...copies.map((c) => c.dir), bundled);
+  return dirs;
 }
 
 export class CodexAppServer implements CodexRpc {
@@ -78,10 +116,17 @@ export class CodexAppServer implements CodexRpc {
     if (this.connecting) return this.connecting;
     if (this.options.socketPath) return this.connectSocket(this.options.socketPath);
     if (!this.options.command) return Promise.reject(new Error("Codex command or socket is required"));
-    const child = spawn(this.options.command, this.options.args ?? [], {
-      stdio: ["pipe", "pipe", "pipe"],
+    let spec;
+    try {
+      const command = typeof this.options.command === "function" ? this.options.command() : this.options.command;
       // Keep the user's Codex login and configuration in their existing home.
-      env: { ...process.env },
+      spec = launchSpec(command, this.options.args ?? [], { ...process.env });
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+    const child = spawn(spec.command, spec.args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: spec.env,
       windowsHide: true,
     });
     this.child = child;
@@ -91,7 +136,10 @@ export class CodexAppServer implements CodexRpc {
       if (this.child !== child) return;
       this.child = undefined;
       this.connecting = undefined;
-      child.kill();
+      // Nothing more from this child may reach the bridge while it is being stopped.
+      child.stdout.removeAllListeners("data");
+      child.stderr.removeAllListeners("data");
+      closeChild(child);
       for (const entry of this.pending.values()) {
         clearTimeout(entry.timer);
         entry.reject(error);
@@ -136,6 +184,12 @@ export class CodexAppServer implements CodexRpc {
   private connectSocket(socketPath: string): Promise<void> {
     if (!path.isAbsolute(socketPath)) {
       return Promise.reject(new Error("codexSocket must be an absolute IPC path"));
+    }
+    // Node reaches only named pipes on Windows, and Codex's control socket there is AF_UNIX.
+    if (process.platform === "win32" && !/^\\\\[.?]\\pipe\\/i.test(socketPath)) {
+      return Promise.reject(new Error(
+        "On Windows the Codex control socket cannot be opened from Node; set codexTransport to stdio",
+      ));
     }
     const attempt: Promise<void> = loadWs().then(
       ({ default: WebSocketImpl }) => this.openSocket(WebSocketImpl, socketPath),
@@ -193,7 +247,7 @@ export class CodexAppServer implements CodexRpc {
 
   private async initialize(connection: ChildProcessWithoutNullStreams | WebSocket): Promise<void> {
     await this.rawRequest("initialize", {
-      clientInfo: { name: "wechat_clawbot", title: "WeChat Clawbot", version: "1.5.0" },
+      clientInfo: { name: "wechat_clawbot", title: "WeChat Clawbot", version: "2.0.0" },
       capabilities: { experimentalApi: true },
     });
     this.write(connection, { method: "initialized", params: {} });
@@ -206,6 +260,9 @@ export class CodexAppServer implements CodexRpc {
   }
 
   private receive(connection: ChildProcessWithoutNullStreams | WebSocket, message: RpcMessage): void {
+    // A connection being closed (Codex switched off, a failed one) may still talk for a moment:
+    // nothing from it reaches the owner or the progress records.
+    if (this.child !== connection && this.socket !== connection) return;
     if (message.method) {
       if (message.id !== undefined) {
         // No automatic approval of commands, files, or permissions.
@@ -265,6 +322,10 @@ export class CodexAppServer implements CodexRpc {
     this.socket = undefined;
     // Socket mode only closes our connection, never the shared daemon.
     socket?.terminate();
-    child?.kill();
+    if (child) {
+      child.stdout.removeAllListeners("data");
+      child.stderr.removeAllListeners("data");
+      closeChild(child);
+    }
   }
 }

@@ -16,10 +16,15 @@
 //   request                    ask for full access to the calendar, then to reminders (each prompt once;
 //                              `calendar` / `reminders`: false skips one)
 //   calendars                  every event calendar with its account
-//   events                     occurrences in [from, to), recurring ones expanded
+//   events                     occurrences in [from, to), recurring ones expanded (`people`: who is on each)
+//   eventDetail                one event with everyone on it, and whether its calendar can send invitations
 //   ensureCalendar             the dedicated calendar: a known id, an adopted one, or a new one
 //   add                        add one event (and report what it overlaps)
 //   update / delete            change or remove one occurrence (or the series from it on)
+//   invite                     invite people: a new event saved with them, or people added to an existing
+//                              one; `check` saves nothing. The only command that sends invitations
+//   invitecheck / invitetest   which EventKit pieces inviting needs are missing; attendees on events never
+//                              saved (both need no permission)
 //   ensureAlarmList            the reminders list alarms go into: a known id, one of that name, or a new one
 //   alarmAdd                   one alarm: an urgent reminder at a time of day
 //   alarms                     the reminders in the alarm list
@@ -210,12 +215,14 @@ func calendar(id: String) throws -> EKCalendar {
   return cal
 }
 
-func describe(_ event: EKEvent) -> [String: Any] {
+/// An event; with `people` > 0 also its organizer and up to that many attendees.
+func describe(_ event: EKEvent, people cap: Int = 0) -> [String: Any] {
   var out: [String: Any] = [
     "id": event.eventIdentifier ?? "",
     "calendarId": event.calendar?.calendarIdentifier ?? "",
     "calendar": event.calendar?.title ?? "",
     "account": event.calendar?.source?.title ?? "",
+    "accountType": event.calendar?.source.map { sourceType($0.sourceType) } ?? "",
     "title": event.title ?? "",
     "start": isoString(event.startDate),
     "end": isoString(event.endDate),
@@ -228,7 +235,18 @@ func describe(_ event: EKEvent) -> [String: Any] {
   if let occurrence = event.occurrenceDate { out["occurrence"] = isoString(occurrence) }
   if let attendees = event.attendees, !attendees.isEmpty {
     out["attendees"] = attendees.count
-    out["organizerIsMe"] = event.organizer?.isCurrentUser ?? false
+    // Absent when nobody is named as organizer: neither "yours" nor "someone else's".
+    if let organizer = event.organizer { out["organizerIsMe"] = organizer.isCurrentUser }
+  }
+  if cap > 0 {
+    // Never the Contacts-backed fields (contactPredicate, the address book):
+    // they would put up a Contacts permission prompt.
+    if let organizer = event.organizer { out["organizer"] = describePerson(organizer) }
+    let all = event.attendees ?? []
+    if !all.isEmpty {
+      out["people"] = all.prefix(cap).map(describePerson)
+      out["peopleTotal"] = all.count
+    }
   }
   if let alarms = event.alarms, !alarms.isEmpty {
     out["alertMinutes"] = alarms.compactMap { $0.absoluteDate == nil ? alertMinutes($0) : nil }
@@ -241,6 +259,98 @@ func describe(_ event: EKEvent) -> [String: Any] {
 func alertMinutes(_ alarm: EKAlarm) -> Int? {
   let minutes = -alarm.relativeOffset / 60
   return minutes.isFinite && abs(minutes) < 1e9 ? Int(minutes) : nil
+}
+
+// MARK: - People on an event
+
+func participantStatus(_ s: EKParticipantStatus) -> String {
+  switch s {
+  case .pending: return "pending"
+  case .accepted: return "accepted"
+  case .declined: return "declined"
+  case .tentative: return "tentative"
+  case .delegated: return "delegated"
+  case .completed: return "completed"
+  case .inProcess: return "inProcess"
+  case .unknown: return "unknown"
+  @unknown default: return "unknown"
+  }
+}
+
+func participantRole(_ r: EKParticipantRole) -> String {
+  switch r {
+  case .required: return "required"
+  case .optional: return "optional"
+  case .chair: return "chair"
+  case .nonParticipant: return "nonParticipant"
+  case .unknown: return "unknown"
+  @unknown default: return "unknown"
+  }
+}
+
+func participantType(_ t: EKParticipantType) -> String {
+  switch t {
+  case .person: return "person"
+  case .room: return "room"
+  case .resource: return "resource"
+  case .group: return "group"
+  case .unknown: return "unknown"
+  @unknown default: return "unknown"
+  }
+}
+
+/// EKParticipantScheduleStatus (public enum, read through a private getter): whether a sent invitation got through.
+let scheduleStatusNames = ["none", "pending", "sent", "delivered", "recipientNotRecognized", "noPrivileges",
+                           "deliveryFailed", "cannotDeliver", "recipientNotAllowed"]
+
+/// One address, plainly: something@domain.tld, nothing that would split it or hide a second one, and
+/// nothing a mailto: URL would read differently (? # % & = / start a query, a fragment or an escape).
+func validEmail(_ s: String) -> Bool {
+  guard !s.isEmpty, s.count <= 254,
+        s.unicodeScalars.allSatisfy({ $0.value > 32 && $0.value != 127 && !"<>(),;:\"[]\\?#%&=/".unicodeScalars.contains($0) }) else {
+    return false
+  }
+  let parts = s.split(separator: "@", omittingEmptySubsequences: false)
+  guard parts.count == 2, !parts[0].isEmpty, parts[0].count <= 64 else { return false }
+  let domain = parts[1]
+  return domain.contains(".") && !domain.hasPrefix(".") && !domain.hasSuffix(".") && !domain.contains("..")
+}
+
+/// A participant's address: from its mailto: URL, else EventKit's own (private) emailAddress (Exchange
+/// people may have a urn: URL). Other kinds (a phone number) have none. The URL is read as optional:
+/// the header says it is never nil, but a nil bridged to a non-optional URL would crash the helper.
+func emailOf(_ p: EKParticipant) -> String? {
+  if let url = EKX.value(p, "URL") as? URL {
+    let raw = url.absoluteString
+    if let colon = raw.firstIndex(of: ":"), raw[..<colon].lowercased() == "mailto" {
+      var rest = String(raw[raw.index(after: colon)...])
+      if rest.hasPrefix("//") { rest.removeFirst(2) }
+      if let query = rest.firstIndex(of: "?") { rest = String(rest[..<query]) }
+      let decoded = (rest.removingPercentEncoding ?? rest).trimmingCharacters(in: .whitespaces)
+      if validEmail(decoded) { return decoded }
+    }
+  }
+  if let own = EKX.string(p, "emailAddress")?.trimmingCharacters(in: .whitespaces), validEmail(own) { return own }
+  return nil
+}
+
+/// Text from someone else's calendar, on one line (a name with a line break could fake a line in a question).
+func oneLine(_ text: String) -> String {
+  text.components(separatedBy: .controlCharacters).joined(separator: " ")
+    .components(separatedBy: .newlines).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+}
+
+func describePerson(_ p: EKParticipant) -> [String: Any] {
+  var out: [String: Any] = [
+    "status": participantStatus(p.participantStatus),
+    "role": participantRole(p.participantRole),
+    "type": participantType(p.participantType),
+    "isMe": p.isCurrentUser,
+  ]
+  if let name = p.name.map(oneLine), !name.isEmpty { out["name"] = name }
+  if let email = emailOf(p) { out["email"] = email }
+  if let s = EKX.int(p, "scheduleStatus"), s >= 0, s < scheduleStatusNames.count { out["schedule"] = scheduleStatusNames[s] }
+  return out
 }
 
 /// One occurrence by its event id. Recurring occurrences share an id, so the
@@ -410,7 +520,239 @@ func target(_ request: [String: Any]) throws -> EKEvent {
   guard event.calendar.allowsContentModifications else {
     throw Failure(code: "read_only", message: "calendar \(event.calendar.title) is read-only")
   }
+  // How many people the caller saw on it (and asked the owner about): if that
+  // changed, a save now could tell people nobody asked about.
+  if let expected = (request["expectAttendeeCount"] as? NSNumber)?.intValue, expected != (event.attendees?.count ?? 0) {
+    throw Failure(code: "attendees_changed", message: "the people on this event changed")
+  }
+  // And who they were: one person swapped for another keeps the count.
+  if let expected = request["expectPeople"] as? [Any],
+     Set(expected.compactMap { ($0 as? String)?.lowercased() }) != Set(addresses(event)) {
+    throw Failure(code: "attendees_changed", message: "the people on this event changed")
+  }
   return event
+}
+
+// MARK: - Invitations
+//
+// EventKit's public API can read who is on an event but not add anyone. Adding
+// goes through the calls Calendar.app itself runs for AppleScript's `make new
+// attendee`: +[EKAttendee attendeeWithName:emailAddress:], -[EKCalendarItem
+// addAttendee:], then the ordinary save. At save time EventKit makes the
+// calendar's own identity the organizer, and the account's server (iCloud,
+// Exchange, Google) sends the invitations when CalendarAgent syncs the event.
+// Undocumented, so every call checks first that the method is still there and
+// fails with "invite_missing" instead of crashing.
+
+enum EKX {
+  static func missing(_ what: String) -> Failure {
+    Failure(code: "invite_missing", message: "EventKit changed: \(what) is gone")
+  }
+
+  /// A getter read through key-value coding (which boxes BOOL and integer results), only if the object has it.
+  static func value(_ target: NSObject, _ name: String) -> Any? {
+    guard target.responds(to: NSSelectorFromString(name)) else { return nil }
+    return target.value(forKey: name)
+  }
+
+  static func flag(_ target: NSObject, _ name: String) -> Bool? { (value(target, name) as? NSNumber)?.boolValue }
+  static func int(_ target: NSObject, _ name: String) -> Int? { (value(target, name) as? NSNumber)?.intValue }
+  static func string(_ target: NSObject, _ name: String) -> String? { value(target, name) as? String }
+  static func object(_ target: NSObject, _ name: String) -> NSObject? { value(target, name) as? NSObject }
+
+  /// An attendee as Calendar.app makes one: a fresh UUID and a mailto: URL.
+  static func attendee(name: String?, email: String) throws -> NSObject {
+    let sel = NSSelectorFromString("attendeeWithName:emailAddress:")
+    guard let cls: AnyClass = NSClassFromString("EKAttendee"), let method = class_getClassMethod(cls, sel) else {
+      throw missing("EKAttendee.attendeeWithName:emailAddress:")
+    }
+    typealias F = @convention(c) (AnyClass, Selector, NSString?, NSString?) -> Unmanaged<NSObject>?
+    let make = unsafeBitCast(method_getImplementation(method), to: F.self)
+    guard let made = make(cls, sel, name.map { $0 as NSString }, email as NSString)?.takeUnretainedValue() else {
+      throw Failure(code: "invite_failed", message: "EventKit made no attendee")
+    }
+    return made
+  }
+
+  static func add(_ attendee: NSObject, to event: EKEvent) throws {
+    let sel = NSSelectorFromString("addAttendee:")
+    guard event.responds(to: sel) else { throw missing("EKCalendarItem.addAttendee:") }
+    typealias F = @convention(c) (NSObject, Selector, NSObject) -> Void
+    unsafeBitCast(event.method(for: sel), to: F.self)(event, sel, attendee)
+  }
+}
+
+/// What inviting relies on, checked on the classes alone: no store, no permission.
+func inviteKitCheck() -> [String] {
+  var missing: [String] = []
+  if let cls: AnyClass = NSClassFromString("EKAttendee") {
+    if class_getClassMethod(cls, NSSelectorFromString("attendeeWithName:emailAddress:")) == nil {
+      missing.append("EKAttendee.attendeeWithName:emailAddress:")
+    }
+  } else {
+    missing.append("EKAttendee")
+  }
+  if class_getInstanceMethod(EKEvent.self, NSSelectorFromString("addAttendee:")) == nil {
+    missing.append("EKCalendarItem.addAttendee:")
+  }
+  return missing
+}
+
+/// A calendar, whether invitations saved in it would be sent (why not), and the address they come from.
+func inviteSupport(_ cal: EKCalendar) -> [String: Any] {
+  var out = describe(cal)
+  if let raw = EKX.string(cal, "selfIdentityEmail") ?? EKX.string(cal, "ownerIdentityEmail") {
+    let address = raw.lowercased().hasPrefix("mailto:") ? String(raw.dropFirst(7)) : raw
+    if validEmail(address) { out["sender"] = address }
+  }
+  var why: String? = nil
+  if !cal.allowsContentModifications {
+    why = "read_only"
+  } else if let type = cal.source?.sourceType, type == .local {
+    // On My Mac: no server would send it.
+    why = "local"
+  } else if let type = cal.source?.sourceType, type == .subscribed || type == .birthdays {
+    why = "read_only"
+  } else if EKX.flag(cal, "allowsScheduling") == false {
+    why = "no_scheduling"
+  } else if let source = cal.source, let constraints = EKX.object(source, "constraints") {
+    if EKX.flag(constraints, "supportsOutgoingInvitations") == false {
+      why = "account_cannot_send"
+    } else if EKX.flag(constraints, "requiresOutgoingInvitationsInDefaultCalendar") == true
+      && EKX.flag(cal, "isDefaultSchedulingCalendar") == false {
+      // Exchange: invitations go out from the account's main calendar only.
+      why = "default_only"
+    }
+  }
+  out["canInvite"] = why == nil
+  if let why { out["why"] = why }
+  if let max = EKX.int(cal, "maxAttendees"), max > 0 { out["maxAttendees"] = max }
+  return out
+}
+
+struct Invitee {
+  let email: String
+  let name: String?
+}
+
+/// The people a request names, [{email, name?}]: each address checked, none twice.
+func parsePeople(_ raw: Any?) throws -> (people: [Invitee], invalid: [[String: Any]]) {
+  guard let list = raw as? [Any], !list.isEmpty else { throw Failure(code: "bad_request", message: "people is missing") }
+  var people: [Invitee] = []
+  var invalid: [[String: Any]] = []
+  var seen = Set<String>()
+  for (index, item) in list.enumerated() {
+    let entry = item as? [String: Any] ?? [:]
+    let email = ((entry["email"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    // Indexes, never the address: what goes back can end up in a log.
+    guard validEmail(email) else {
+      invalid.append(["index": index, "reason": "bad_email"])
+      continue
+    }
+    guard seen.insert(email.lowercased()).inserted else { continue }
+    let name = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    people.append(Invitee(email: email, name: name?.isEmpty == false ? name : nil))
+  }
+  return (people, invalid)
+}
+
+/// The addresses on an event now, lowercased and sorted (what the caller showed the owner).
+func addresses(_ event: EKEvent) -> [String] {
+  Set((event.attendees ?? []).compactMap { emailOf($0)?.lowercased() }).sorted()
+}
+
+/// Invite people. A new event: {calendarId, fields, people}. An existing one:
+/// {eventId, occurrence, currentStart, expectCalendarId, expectPeople, fields?,
+/// people}, only when the owner organises it or nobody is on it yet. With
+/// `check` nothing is saved: it reports what would happen. Committing repeats
+/// every check, and refuses if the people on the event are no longer the ones
+/// the owner was shown.
+/// Title, time, place, notes and link: what invitees will read, as one comparable string.
+func fingerprint(_ event: EKEvent) -> String {
+  [event.title ?? "", isoString(event.startDate), isoString(event.endDate), event.isAllDay ? "allDay" : "",
+   event.location ?? "", event.notes ?? "", event.url?.absoluteString ?? ""].joined(separator: "\u{1F}")
+}
+
+func invite(_ request: [String: Any]) throws -> [String: Any] {
+  var beforeChange: String? = nil
+  try requireFullAccess()
+  let kit = inviteKitCheck()
+  if !kit.isEmpty { throw EKX.missing(kit.joined(separator: ", ")) }
+  let checkOnly = request["check"] as? Bool == true
+  let (people, invalid) = try parsePeople(request["people"])
+  let event: EKEvent
+  if request["eventId"] != nil {
+    event = try target(request)
+    if event.hasRecurrenceRules {
+      throw Failure(code: "recurring_unsupported", message: "inviting to a recurring event is not supported")
+    }
+    // People on it already: only its organizer adds more (an organizer nobody names counts as someone else).
+    if !(event.attendees ?? []).isEmpty && event.organizer?.isCurrentUser != true {
+      throw Failure(code: "not_organizer", message: "someone else organises this event")
+    }
+    // What the owner was shown, as it was before this change: edited in the meantime, nothing is saved.
+    let before = fingerprint(event)
+    if let expected = request["expectBefore"] as? String, expected != before {
+      throw Failure(code: "event_changed", message: "the event changed")
+    }
+    beforeChange = before
+    if let fields = request["fields"] as? [String: Any] { try applyFields(event, fields, creating: false) }
+  } else {
+    let cal = try calendar(id: request["calendarId"] as? String ?? "")
+    guard cal.allowsContentModifications else {
+      throw Failure(code: "read_only", message: "calendar \(cal.title) is read-only")
+    }
+    let fields = request["fields"] as? [String: Any] ?? [:]
+    guard let title = fields["title"] as? String, !title.isEmpty else {
+      throw Failure(code: "bad_request", message: "title is missing")
+    }
+    event = EKEvent(eventStore: store)
+    event.calendar = cal
+    try applyFields(event, fields, creating: true)
+  }
+  var support = inviteSupport(event.calendar)
+  // Private; it only means something once the event has its calendar.
+  if support["canInvite"] as? Bool == true, EKX.flag(event, "allowsAttendeesModifications") == false {
+    support["canInvite"] = false
+    support["why"] = "not_allowed"
+  }
+  let current = addresses(event)
+  let onIt = Set(current)
+  let adding = people.filter { !onIt.contains($0.email.lowercased()) }
+  let limit = (request["max"] as? NSNumber)?.intValue ?? 20
+  var out: [String: Any] = [
+    "ok": true, "calendar": support, "current": current,
+    "already": people.filter { onIt.contains($0.email.lowercased()) }.map { $0.email },
+    "adding": adding.map { $0.email }, "invalid": invalid,
+    "ended": event.endDate < Date(), "max": limit, "attendees": event.attendees?.count ?? 0,
+    "event": describe(event, people: 200),
+  ]
+  if let beforeChange { out["before"] = beforeChange }
+  if checkOnly { return out }
+
+  guard support["canInvite"] as? Bool == true else {
+    throw Failure(code: "cannot_invite", message: support["why"] as? String ?? "")
+  }
+  if let first = invalid.first { throw Failure(code: "bad_email", message: "\((first["index"] as? Int ?? 0) + 1)") }
+  if event.endDate < Date() { throw Failure(code: "ended", message: "the event is over") }
+  if adding.isEmpty { throw Failure(code: "nobody_new", message: "everyone named is on it already") }
+  if adding.count > limit { throw Failure(code: "too_many", message: "\(limit)") }
+  // The organizer EventKit adds at save time is one more on the list.
+  if let max = support["maxAttendees"] as? Int, current.count + adding.count + 1 > max {
+    throw Failure(code: "too_many", message: "\(max)")
+  }
+  try beforeDeadline()
+  for person in adding { try EKX.add(try EKX.attendee(name: person.name, email: person.email), to: event) }
+  try store.save(event, span: .thisEvent, commit: true)
+  // What EventKit kept; the server sends the invitations when the event syncs.
+  let saved = Set(addresses(event))
+  out = [
+    "ok": true, "calendar": support, "event": describe(event, people: 200),
+    "invited": adding.filter { saved.contains($0.email.lowercased()) }.map { $0.email },
+    "missing": adding.filter { !saved.contains($0.email.lowercased()) }.map { $0.email },
+    "overlaps": overlaps(event.startDate, event.endDate, except: event.eventIdentifier),
+  ]
+  return out
 }
 
 // MARK: - Alarms: urgent reminders through ReminderKit
@@ -430,10 +772,20 @@ func target(_ request: [String: Any]) throws -> EKEvent {
 // time someone marks a reminder urgent there by hand.
 //
 // Protocol 2 = this file has the alarm commands; 3 = also alarmComplete, and
-// `status` says whether alarms can work on this macOS. The plugin reads it
-// from `status` and tells an older build apart without asking it anything new.
+// `status` says whether alarms can work on this macOS; 4 = the people on an
+// event, eventDetail and invite, and every response says the protocol (so a
+// caller can tell an older build from any answer, not only `status`). The
+// plugin tells an older build apart without asking it anything new.
 // Every change to this file bumps it (a regression test holds the two together).
-let helperProtocol = 3
+let helperProtocol = 4
+
+/// Every response carries the protocol: an older build's answer to `events`
+/// with `people` silently has no people, and this is how the caller notices.
+func stamped(_ object: [String: Any]) -> [String: Any] {
+  var out = object
+  if out["protocol"] == nil { out["protocol"] = helperProtocol }
+  return out
+}
 
 func remindersAuthorization() -> String {
   switch EKEventStore.authorizationStatus(for: .reminder) {
@@ -841,9 +1193,12 @@ func handle(_ request: [String: Any]) throws -> [String: Any] {
   switch cmd {
   case "status":
     let missing = reminderKitCheck()
+    let inviteMissing = inviteKitCheck()
     var out: [String: Any] = ["ok": true, "authorization": authorization(), "reminders": remindersAuthorization(),
-                              "protocol": helperProtocol, "alarms": missing.isEmpty ? "supported" : "unsupported"]
+                              "protocol": helperProtocol, "alarms": missing.isEmpty ? "supported" : "unsupported",
+                              "invite": inviteMissing.isEmpty ? "supported" : "unsupported"]
     if !missing.isEmpty { out["missing"] = missing }
+    if !inviteMissing.isEmpty { out["inviteMissing"] = inviteMissing }
     return out
 
   case "request":
@@ -898,7 +1253,45 @@ func handle(_ request: [String: Any]) throws -> [String: Any] {
     }
     let predicate = store.predicateForEvents(withStart: from, end: to, calendars: nil)
     let events = store.events(matching: predicate).sorted { $0.startDate < $1.startDate }
-    return ["ok": true, "events": events.map(describe), "calendars": eventCalendars().map(describe)]
+    let people = request["people"] as? Bool == true ? 50 : 0
+    return ["ok": true, "events": events.map { describe($0, people: people) }, "calendars": eventCalendars().map(describe)]
+
+  case "eventDetail":
+    try requireFullAccess()
+    let event = try occurrence(id: request["eventId"] as? String ?? "", original: request["occurrence"], current: request["currentStart"])
+    if let expected = request["expectCalendarId"] as? String, expected != event.calendar.calendarIdentifier {
+      throw Failure(code: "calendar_changed", message: event.calendar.title)
+    }
+    return ["ok": true, "event": describe(event, people: 200), "calendar": inviteSupport(event.calendar)]
+
+  case "invite":
+    return try invite(request)
+
+  case "invitecheck":
+    return ["ok": true, "missing": inviteKitCheck()]
+
+  case "invitetest":
+    // Attendees on events that are never saved: needs no permission and
+    // touches no calendar. Shows that this macOS still builds attendees the
+    // way the invite command does, and what EventKit reads back.
+    let missing = inviteKitCheck()
+    var results: [[String: Any]] = []
+    if missing.isEmpty {
+      for c in (request["cases"] as? [[String: Any]]) ?? [] {
+        var row: [String: Any] = ["name": c["name"] as? String ?? ""]
+        do {
+          let (people, invalid) = try parsePeople(c["people"])
+          let event = EKEvent(eventStore: store)
+          for person in people { try EKX.add(try EKX.attendee(name: person.name, email: person.email), to: event) }
+          row["invalid"] = invalid
+          row["people"] = (event.attendees ?? []).map(describePerson)
+        } catch let f as Failure {
+          row["error"] = f.code
+        }
+        results.append(row)
+      }
+    }
+    return ["ok": true, "missing": missing, "results": results]
 
   case "ensureCalendar":
     try requireFullAccess()
@@ -993,14 +1386,14 @@ do {
     DispatchQueue.global().asyncAfter(deadline: .now() + wait) {
       // Unlike a refusal before committing ("deadline"), this one cannot know
       // whether a save already in progress went through.
-      respond(["ok": false, "code": "timeout", "error": "took too long; a change may or may not have been saved"], to: responsePath)
+      respond(stamped(["ok": false, "code": "timeout", "error": "took too long; a change may or may not have been saved"]), to: responsePath)
       exit(0)
     }
   }
-  respond(try handle(request), to: responsePath)
+  respond(stamped(try handle(request)), to: responsePath)
 } catch let failure as Failure {
-  respond(["ok": false, "code": failure.code, "error": failure.message], to: responsePath)
+  respond(stamped(["ok": false, "code": failure.code, "error": failure.message]), to: responsePath)
 } catch {
-  respond(["ok": false, "code": "error", "error": error.localizedDescription], to: responsePath)
+  respond(stamped(["ok": false, "code": "error", "error": error.localizedDescription]), to: responsePath)
 }
 exit(0)

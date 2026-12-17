@@ -3,9 +3,11 @@ import path from "node:path";
 import os from "node:os";
 import type { Context } from "@deepseek-ai/cordis";
 import { defineTool, type ParameterSchemaSpec } from "@deepseek-ai/dsh-tools";
+import { codexApprovalQuestion, parseApprovalReply, timedOut, type CodexFileChange } from "./approvals.js";
 import type { ClawbotConfig } from "./config.js";
 import { CodexAppServer, CodexRpcError, findCodexBinary, type CodexRpc, type RpcMessage } from "./codex-rpc.js";
 import { CodexProgressStore } from "./codex-progress.js";
+import type { OwnerAnswer } from "./mac-calendar.js";
 
 type Status = { type: string; activeFlags?: string[] };
 type Item = { type: string; text?: string; content?: Array<{ type: string; text?: string }>; status?: string };
@@ -21,8 +23,30 @@ export type CodexThread = {
   turns?: Turn[];
 };
 type ThreadPage = { data: CodexThread[]; nextCursor: string | null };
-type PeerConfig = Pick<ClawbotConfig, "codexPeer" | "codexTransport" | "codexBinary" | "codexSocket">;
+type PeerConfig = Pick<ClawbotConfig, "codexPeer" | "codexTransport" | "codexBinary" | "codexSocket">
+  & Partial<Pick<ClawbotConfig, "approvalTimeoutMs">>;
 const SOURCES = ["cli", "vscode", "appServer", "exec", "unknown"];
+/** How long a question Codex asks waits for the owner (a permission request waits approvalTimeoutMs). */
+const QUESTION_MS = 300_000;
+/** A permission request's wait when the config has none: the default of approvalTimeoutMs. */
+const APPROVAL_MS = 600_000;
+
+/**
+ * The files a fileChange item lists (its `changes`, in item/started and again in item/fileChange/patchUpdated:
+ * path and kind, a string or `{ type }`; an update that moves the file has `{ type: "update", move_path }`).
+ */
+function fileChangesOf(item: unknown): CodexFileChange[] | undefined {
+  const changes = (item as { changes?: unknown } | null)?.changes;
+  if (!Array.isArray(changes)) return undefined;
+  return changes.flatMap((change) => {
+    const c = change as { path?: unknown; kind?: unknown } | null;
+    if (typeof c?.path !== "string") return [];
+    const k = typeof c.kind === "object" && c.kind !== null ? c.kind as { type?: unknown; move_path?: unknown } : undefined;
+    const kind = typeof c.kind === "string" ? c.kind : k?.type;
+    const movePath = typeof k?.move_path === "string" && k.move_path.trim() !== "" ? k.move_path : undefined;
+    return [{ path: c.path, ...(typeof kind === "string" ? { kind } : {}), ...(movePath === undefined ? {} : { movePath }) }];
+  });
+}
 
 function stateLabel(status: Status): string {
   if (status.type === "active") {
@@ -37,22 +61,33 @@ function describe(thread: CodexThread): string {
 }
 
 export class CodexPeer {
-  private readonly rpc: CodexRpc;
+  private rpc: CodexRpc;
+  /** A fresh, not yet connected server; the one in use is replaced when Codex is switched off. */
+  private readonly openRpc: () => CodexRpc;
   private readonly threads = new Map<string, CodexThread>();
   private readonly sends = new Map<string, Promise<unknown>>();
   private readonly questions = new Map<string, { threadId: unknown; turnId: unknown; abort: AbortController }>();
+  /** The files each fileChange item listed last (item/started, item/fileChange/patchUpdated), by item id: its permission request lists them. */
+  private readonly fileChanges = new Map<string, CodexFileChange[]>();
 
   constructor(
     private readonly config: PeerConfig,
     readonly progress: CodexProgressStore,
     options: {
       rpc?: CodexRpc;
-      askWechat?: (question: string, signal?: AbortSignal) => Promise<string | null>;
+      /**
+       * Ask the account owner on WeChat (never whoever else is chatting, never the desktop pet) and wait up to
+       * `timeoutMs` (0: no limit): their reply, or why there is none. Codex's permission requests and its
+       * questions come here.
+       */
+      askOwner?: (question: string, timeoutMs: number, signal?: AbortSignal) => Promise<OwnerAnswer>;
+      /** Tell the owner what became of a permission request: 已批准 / 已拒绝, or that time ran out. */
+      tellOwner?: (text: string) => void;
     } = {},
   ) {
-    this.rpc = options.rpc ?? new CodexAppServer({
+    this.openRpc = () => options.rpc ?? new CodexAppServer({
       ...(config.codexTransport === "stdio" ? {
-        command: findCodexBinary(config.codexBinary), args: ["app-server", "--listen", "stdio://"],
+        command: () => findCodexBinary(config.codexBinary), args: ["app-server", "--listen", "stdio://"],
       } : {
         socketPath: config.codexSocket ?? path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "app-server-control", "app-server-control.sock"),
       }),
@@ -69,10 +104,17 @@ export class CodexPeer {
         this.questions.set(key, { threadId: params.threadId, turnId: params.turnId, abort });
         try {
           if (message.method === "item/commandExecution/requestApproval" || message.method === "item/fileChange/requestApproval") {
-            const detail = params.command ?? params.reason ?? params.itemId ?? "文件改动";
-            const reply = await options.askWechat?.(`【Codex 权限请求】\n${String(detail).slice(0, 2_000)}\n请回复: 同意 / 拒绝`, abort.signal);
+            // The same question as DSH's own requests (audit A5): what will run, cleaned and shortened; the
+            // same strict reading of the answer (only a clear 同意 or the like); approvalTimeoutMs, then a no.
+            const timeoutMs = typeof config.approvalTimeoutMs === "number" && Number.isFinite(config.approvalTimeoutMs)
+              ? Math.max(0, config.approvalTimeoutMs) : APPROVAL_MS;
+            const files = typeof params.itemId === "string" ? this.fileChanges.get(params.itemId) : undefined;
+            const question = codexApprovalQuestion({ method: message.method, params, files, timeoutMs });
+            const answer = await options.askOwner?.(question, timeoutMs, abort.signal);
             if (abort.signal.aborted) return undefined;
-            const accepted = /^(同意|允许|批准|确认|yes|y|ok|approve)[。.!！\s]*$/i.test(reply?.trim() ?? "");
+            const accepted = answer?.status === "answered" && parseApprovalReply(answer.reply) === "yes";
+            if (answer?.status === "answered") options.tellOwner?.(accepted ? "已批准。" : "已拒绝。");
+            else if (answer?.status === "timeout" && timeoutMs > 0) options.tellOwner?.(timedOut(timeoutMs, "Codex"));
             return { decision: accepted ? "accept" : "decline" };
           }
           if (message.method === "item/permissions/requestApproval") return { permissions: {} };
@@ -81,9 +123,9 @@ export class CodexPeer {
             const questions = params.questions as Array<{ id: string; question: string }> | undefined;
             const answers: Record<string, { answers: string[] }> = {};
             for (const question of questions ?? []) {
-              const reply = await options.askWechat?.(`【Codex 提问】\n${question.question}`, abort.signal);
+              const answer = await options.askOwner?.(`【Codex 提问】\n${question.question}`, QUESTION_MS, abort.signal);
               if (abort.signal.aborted) return undefined;
-              answers[question.id] = { answers: reply === null || reply === undefined ? [] : [reply] };
+              answers[question.id] = { answers: answer?.status === "answered" ? [answer.reply] : [] };
             }
             return { answers };
           }
@@ -91,10 +133,21 @@ export class CodexPeer {
         } finally { this.questions.delete(key); }
       },
     });
+    this.rpc = this.openRpc();
   }
 
   private enabled(): void {
     if (!this.config.codexPeer) throw new Error("Codex 会话联动已在设置里关闭");
+  }
+
+  /**
+   * The settings switch went off: end the Codex connection and its pending
+   * questions, but stay usable — the same peer serves again when the switch
+   * comes back on (close() left it disposed, so every tool failed until DSH restarted).
+   */
+  suspend(): void {
+    this.close();
+    this.rpc = this.openRpc();
   }
 
   close(): void {
@@ -235,6 +288,13 @@ export class CodexPeer {
     });
   }
 
+  /** The files Codex listed last for a fileChange item; the 200 latest items are kept. */
+  private rememberFiles(itemId: string, files: CodexFileChange[]): void {
+    this.fileChanges.delete(itemId);
+    this.fileChanges.set(itemId, files);
+    while (this.fileChanges.size > 200) this.fileChanges.delete(this.fileChanges.keys().next().value!);
+  }
+
   private observe(message: RpcMessage): void {
     const params = message.params ?? {};
     if (message.method === "serverRequest/resolved") this.questions.get(JSON.stringify(params.requestId))?.abort.abort();
@@ -256,6 +316,15 @@ export class CodexPeer {
     if (message.method === "item/started") {
       const item = params.item as Item;
       if (item?.type) this.record(id, "running", `正在执行: ${item.type}`, params.turnId);
+      // A file change announces its files before it asks to write them: its permission request lists them.
+      const itemId = (params.item as { id?: unknown } | undefined)?.id;
+      const files = item?.type === "fileChange" ? fileChangesOf(item) : undefined;
+      if (typeof itemId === "string" && files !== undefined) this.rememberFiles(itemId, files);
+    }
+    // The patch can change while the item runs: Codex sends the whole list again, and the request lists that one.
+    if (message.method === "item/fileChange/patchUpdated" && typeof params.itemId === "string") {
+      const files = fileChangesOf(params);
+      if (files !== undefined) this.rememberFiles(params.itemId, files);
     }
     if (message.method === "thread/status/changed") {
       const status = params.status as Status;

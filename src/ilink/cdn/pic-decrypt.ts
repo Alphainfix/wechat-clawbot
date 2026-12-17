@@ -1,14 +1,35 @@
 import { decryptAesEcb } from "./aes-ecb.js";
 import { buildCdnDownloadUrl, ENABLE_CDN_URL_FALLBACK } from "./cdn-url.js";
 import { logger } from "../util/logger.js";
+import { downloadTimeLimitMs, withTimeLimit } from "../../time-limit.js";
 
 /**
- * Download raw bytes from the CDN (no decryption).
+ * How a download is bounded (audit B4, HANG-2): `signal` stops it (the listener stopping), `timeoutMs`
+ * covers the whole of it, the body included (default: the longest download limit), and past
+ * `maxBytes` it stops rather than holding more in memory.
  */
-async function fetchCdnBytes(url: string, label: string): Promise<Buffer> {
+export type CdnDownloadLimits = { signal?: AbortSignal; timeoutMs?: number; maxBytes?: number };
+
+/** A download stopped because the media is larger than it may be. */
+export class MediaTooLargeError extends Error {
+  readonly bytes: number;
+  constructor(bytes: number, max: number) {
+    super(`media is ${bytes} bytes or more, over the ${max}-byte limit`);
+    this.name = "MediaTooLargeError";
+    this.bytes = bytes;
+  }
+}
+
+/**
+ * Download raw bytes from the CDN (no decryption), within `limits`. It used to be a bare
+ * `fetch`: a CDN that sent its headers and then nothing held every later WeChat message for
+ * Node's own ~300 s, and a 120 MB picture was taken whole.
+ */
+async function fetchCdnBytes(url: string, label: string, limits: CdnDownloadLimits = {}): Promise<Buffer> {
+  const signal = withTimeLimit(limits.signal, limits.timeoutMs ?? downloadTimeLimitMs(undefined));
   let res: Response;
   try {
-    res = await fetch(url);
+    res = await fetch(url, { signal });
   } catch (err) {
     const cause =
       (err as NodeJS.ErrnoException).cause ?? (err as NodeJS.ErrnoException).code ?? "(no cause)";
@@ -20,11 +41,36 @@ async function fetchCdnBytes(url: string, label: string): Promise<Buffer> {
   logger.debug(`${label}: response status=${res.status} ok=${res.ok}`);
   if (!res.ok) {
     const body = await res.text().catch(() => "(unreadable)");
-    const msg = `${label}: CDN download ${res.status} ${res.statusText} body=${body}`;
+    const msg = `${label}: CDN download ${res.status} ${res.statusText} body=${body.slice(0, 300)}`;
     logger.error(msg);
     throw new Error(msg);
   }
-  return Buffer.from(await res.arrayBuffer());
+  const max = limits.maxBytes;
+  const declared = Number(res.headers.get("content-length"));
+  if (max !== undefined && Number.isFinite(declared) && declared > max) {
+    await res.body?.cancel().catch(() => { /* gone */ });
+    throw new MediaTooLargeError(declared, max);
+  }
+  if (res.body === null) return Buffer.alloc(0);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const reader = res.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (max !== undefined && total > max) {
+        await reader.cancel().catch(() => { /* gone */ });
+        throw new MediaTooLargeError(total, max);
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } catch (err) {
+    if (!(err instanceof MediaTooLargeError)) logger.error(`${label}: download failed after ${total} bytes: ${String(err)}`);
+    throw err;
+  }
+  return Buffer.concat(chunks, total);
 }
 
 /**
@@ -61,6 +107,7 @@ export async function downloadAndDecryptBuffer(
   cdnBaseUrl: string,
   label: string,
   fullUrl?: string,
+  limits?: CdnDownloadLimits,
 ): Promise<Buffer> {
   const key = parseAesKey(aesKeyBase64, label);
   let url: string;
@@ -72,7 +119,7 @@ export async function downloadAndDecryptBuffer(
     throw new Error(`${label}: fullUrl is required (CDN URL fallback is disabled)`);
   }
   logger.debug(`${label}: fetching url=${url}`);
-  const encrypted = await fetchCdnBytes(url, label);
+  const encrypted = await fetchCdnBytes(url, label, limits);
   logger.debug(`${label}: downloaded ${encrypted.byteLength} bytes, decrypting`);
   const decrypted = decryptAesEcb(encrypted, key);
   logger.debug(`${label}: decrypted ${decrypted.length} bytes`);
@@ -87,6 +134,7 @@ export async function downloadPlainCdnBuffer(
   cdnBaseUrl: string,
   label: string,
   fullUrl?: string,
+  limits?: CdnDownloadLimits,
 ): Promise<Buffer> {
   let url: string;
   if (fullUrl) {
@@ -97,5 +145,5 @@ export async function downloadPlainCdnBuffer(
     throw new Error(`${label}: fullUrl is required (CDN URL fallback is disabled)`);
   }
   logger.debug(`${label}: fetching url=${url}`);
-  return fetchCdnBytes(url, label);
+  return fetchCdnBytes(url, label, limits);
 }

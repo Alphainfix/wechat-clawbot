@@ -43,14 +43,15 @@ import type { Backlog } from "./backlog.js";
 import { eventText, listDshSessions, readDshSession, sendToDshSession, startDshSession, TAIL_TEXT_CAP } from "./dsh-sessions.js";
 import { notifyOwner } from "./owner-notify.js";
 import { localRequest } from "./secretary.js";
+import type { WebRouteLike } from "./web-auth.js";
 
 /** The one method this file uses, structurally — see models-route.ts. */
 type WebServerLike = {
-  register: (route: {
-    kind: "exact";
-    path: string;
-    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
-  }) => () => void;
+  register: (route: WebRouteLike) => () => void;
+  /** The bound listener's root URL; throws before it binds (from DSH 0.2.1-alpha.3). */
+  getOrigin?: () => string;
+  /** The bound port, undefined before it binds (older hosts have only this). */
+  readonly port?: number;
 };
 
 /** What the route module needs from the plugin body. */
@@ -67,9 +68,13 @@ export type McpRouteDeps = {
   };
   /** Send one plain-text WeChat message (applies the emoji policy). */
   sendText: (to: string, text: string) => Promise<void>;
+  /** Told the host's address once its listener has bound (see mcp-address.ts). */
+  onOrigin?: (origin: string) => void;
+  /** Why there is no account although one is bound: another DSH runs the bot (monitor-lock.ts). */
+  unavailable?: () => string | undefined;
   /** The currently bound account, or null before `clawbot login`. */
   getAccount: () => ResolvedWeixinAccount | null;
-  /** Where a notification waits when WeChat will not let the bot write first (see backlog.ts). */
+  /** Where a notification waits when it cannot go out now (see backlog.ts). */
   backlog?: Backlog;
   /** Shared with the DSH Codex tools. Process-local, never a workspace index. */
   codexProgress?: CodexProgressStore;
@@ -111,6 +116,31 @@ export function ensureMcpToken(): string {
   try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
   logger.info(`mcp: minted a new bridge token at ${file}`);
   return token;
+}
+
+// ---------------------------------------------------------------- the address
+
+/**
+ * Report the host's address once its listener has bound (getOrigin from DSH
+ * 0.2.1-alpha.3, the bare port before that); index.ts decides whether to record
+ * it for clawbot-mcp (mcp-address.ts).
+ */
+function reportOrigin(server: WebServerLike, report: (origin: string) => void, tries = 0): void {
+  let origin: string | undefined;
+  try {
+    origin = server.getOrigin !== undefined
+      ? server.getOrigin()
+      : typeof server.port === "number" ? `http://127.0.0.1:${server.port}` : undefined;
+  } catch {
+    // getOrigin() before the listener bound
+  }
+  if (origin === undefined) {
+    // not bound yet: look again for up to a minute
+    if (tries < 120) setTimeout(() => reportOrigin(server, report, tries + 1), 500).unref();
+    else logger.warn("mcp: the host's address could not be read; clawbot-mcp needs CLAWBOT_DSH_URL");
+    return;
+  }
+  report(origin);
 }
 
 /** Constant-time compare that tolerates length mismatch. */
@@ -447,6 +477,8 @@ export function registerMcpRoutes(ctx: Context, deps: McpRouteDeps): void {
           server.register({
             kind: "exact",
             path: route.path,
+            // Its own Bearer token, checked below (0.3.0 would otherwise require a signed-in browser).
+            auth: "anonymous",
             async handler(req: IncomingMessage, res: ServerResponse) {
               if ((req.method ?? "GET") !== route.method) {
                 send(res, 405, { ok: false, message: `use ${route.method}` });
@@ -486,5 +518,6 @@ export function registerMcpRoutes(ctx: Context, deps: McpRouteDeps): void {
       );
     }
     logger.info(`mcp: bridge routes registered (token at ${tokenPath()})`);
+    if (deps.onOrigin !== undefined) reportOrigin(server, deps.onOrigin);
   });
 }

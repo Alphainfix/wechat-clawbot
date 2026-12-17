@@ -20,8 +20,11 @@ export async function sendWeixinMediaFile(params: {
   text: string;
   opts: WeixinApiOptions & { contextToken?: string; runId?: string };
   cdnBaseUrl: string;
+  /** The whole send's time limit (tool.ts uploadFileTo): no upload try, and no fallback, once it has run out. */
+  signal?: AbortSignal;
 }): Promise<{ messageId: string }> {
   const { filePath, to, text, opts, cdnBaseUrl } = params;
+  const limit = params.signal === undefined ? {} : { signal: params.signal };
   const mime = getMimeFromFilename(filePath);
   const uploadOpts: WeixinApiOptions = { baseUrl: opts.baseUrl, token: opts.token };
 
@@ -32,6 +35,7 @@ export async function sendWeixinMediaFile(params: {
       toUserId: to,
       opts: uploadOpts,
       cdnBaseUrl,
+      ...limit,
     });
     logger.info(
       `[weixin] sendWeixinMediaFile: video upload done filekey=${uploaded.filekey} size=${uploaded.fileSize}`,
@@ -47,12 +51,15 @@ export async function sendWeixinMediaFile(params: {
         toUserId: to,
         opts: uploadOpts,
         cdnBaseUrl,
+        ...limit,
       });
       logger.info(
         `[weixin] sendWeixinMediaFile: image upload done filekey=${uploaded.filekey} size=${uploaded.fileSize}`,
       );
       return sendImageMessageWeixin({ to, text, uploaded, opts });
     } catch (err) {
+      // Out of time: the file path would only start over (audit B4).
+      if (params.signal?.aborted === true) throw err;
       // IMAGE 类型上传失败（如 CDN 服务端返回 -5102031/-5104001）时，
       // 自动降级为文件附件发送，保证图片文件仍能送达。
       logger.warn(
@@ -65,6 +72,7 @@ export async function sendWeixinMediaFile(params: {
         toUserId: to,
         opts: uploadOpts,
         cdnBaseUrl,
+        ...limit,
       });
       logger.info(
         `[weixin] sendWeixinMediaFile: fallback file upload done filekey=${uploaded.filekey} size=${uploaded.fileSize}`,
@@ -84,6 +92,7 @@ export async function sendWeixinMediaFile(params: {
     toUserId: to,
     opts: uploadOpts,
     cdnBaseUrl,
+    ...limit,
   });
   logger.info(
     `[weixin] sendWeixinMediaFile: file upload done filekey=${uploaded.filekey} size=${uploaded.fileSize}`,

@@ -67,8 +67,10 @@ async function uploadMediaToCdn(params: {
   cdnBaseUrl: string;
   mediaType: (typeof UploadMediaType)[keyof typeof UploadMediaType];
   label: string;
+  /** The whole send's time limit (tool.ts uploadFileTo): no new try once it has run out. */
+  signal?: AbortSignal;
 }): Promise<UploadedFileInfo> {
-  const { filePath, toUserId, opts, cdnBaseUrl, mediaType, label } = params;
+  const { filePath, toUserId, opts, cdnBaseUrl, mediaType, label, signal } = params;
 
   const plaintext = await fs.readFile(filePath);
   const rawsize = plaintext.length;
@@ -110,6 +112,7 @@ async function uploadMediaToCdn(params: {
     cdnBaseUrl,
     aeskey,
     label: `${label}[orig filekey=${filekey}]`,
+    ...(signal === undefined ? {} : { signal }),
   });
 
   return {
@@ -127,6 +130,7 @@ export async function uploadFileToWeixin(params: {
   toUserId: string;
   opts: WeixinApiOptions;
   cdnBaseUrl: string;
+  signal?: AbortSignal;
 }): Promise<UploadedFileInfo> {
   return uploadMediaToCdn({
     ...params,
@@ -141,6 +145,7 @@ export async function uploadVideoToWeixin(params: {
   toUserId: string;
   opts: WeixinApiOptions;
   cdnBaseUrl: string;
+  signal?: AbortSignal;
 }): Promise<UploadedFileInfo> {
   return uploadMediaToCdn({
     ...params,
@@ -159,6 +164,7 @@ export async function uploadFileAttachmentToWeixin(params: {
   toUserId: string;
   opts: WeixinApiOptions;
   cdnBaseUrl: string;
+  signal?: AbortSignal;
 }): Promise<UploadedFileInfo> {
   return uploadMediaToCdn({
     ...params,

@@ -11,11 +11,22 @@ export interface PendingAnswer {
   /** The WeChat user id expected to answer. */
   readonly sender: string;
   /**
+   * Only a message written at or after this time (epoch ms) answers it: one
+   * written before the question reached the owner was not an answer to it
+   * (the owner's 「好」 to something the bot said in chat must not approve an
+   * invitation they have not seen). WeChat's clock and this Mac's may differ a
+   * little: a few seconds of slack.
+   */
+  readonly notBefore?: number;
+  /**
    * Resolve with the raw reply text, or `null` when the interaction was
    * aborted (e.g. the approval signal fired). Idempotent.
    */
   resolve: (reply: string | null) => void;
 }
+
+/** How far WeChat's message time may lag this Mac's clock. */
+export const NOT_BEFORE_SLACK_MS = 3_000;
 
 export class PendingRegistry {
   private readonly queue: PendingAnswer[] = [];
@@ -54,9 +65,19 @@ export class PendingRegistry {
     return this.queue.length;
   }
 
-  /** Pop the oldest pending interaction for a sender, if any. */
-  popFor(sender: string): PendingAnswer | undefined {
-    const index = this.queue.findIndex((a) => a.sender === sender);
+  /** Whether a message from `sender` written at `writtenAt` would answer something waiting (popFor would pop it). */
+  waitsFor(sender: string, writtenAt?: number): boolean {
+    return this.indexFor(sender, writtenAt) >= 0;
+  }
+
+  private indexFor(sender: string, writtenAt?: number): number {
+    return this.queue.findIndex((a) => a.sender === sender
+      && (a.notBefore === undefined || writtenAt === undefined || writtenAt >= a.notBefore - NOT_BEFORE_SLACK_MS));
+  }
+
+  /** Pop the oldest pending interaction for a sender that a message written at `writtenAt` can answer, if any. */
+  popFor(sender: string, writtenAt?: number): PendingAnswer | undefined {
+    const index = this.indexFor(sender, writtenAt);
     if (index < 0) return undefined;
     const [answer] = this.queue.splice(index, 1);
     return answer;

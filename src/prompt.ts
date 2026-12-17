@@ -22,6 +22,7 @@ import {
   zonedDatePlus,
   zonedWeekday,
 } from "./localtime.js";
+import { logger } from "./ilink/util/logger.js";
 import { loadMemoryText } from "./memory.js";
 import type { ScheduleGeneration } from "./schedule-migrate.js";
 
@@ -74,17 +75,19 @@ import type { ScheduleGeneration } from "./schedule-migrate.js";
  * Dates are stepped through the zoned calendar, never by adding 24h, which
  * would drift across a DST boundary.
  */
-function currentTimeSection(): string {
+function currentTimeSection(desktop = true): string {
   const now = new Date();
   const today = zonedDate(now);
   const tomorrow = zonedDatePlus(1, now);
   const dayAfter = zonedDatePlus(2, now);
+  // The two clauses for messages typed on this computer (the 微信 Bot page, a desktop pet): built in.
+  // Without them (desktop = false) the section is byte for byte native-vision's (test/fixtures).
   return `## 当前日期（每天只变一次；一切时间推算都以这里为唯一基准）
 - 今天:${today}(${zonedWeekday(today)})　明天:${tomorrow}(${zonedWeekday(tomorrow)})　后天:${dayAfter}(${zonedWeekday(dayAfter)})　时区:${USER_TIME_ZONE}
 - 你能写的日期只有上面这三个(更远的按它们往后推)。**绝不要从聊天记录里抄日期** —— 上一条消息可能是好几天前的,抄过来就整整错开几天(真出过:今天是 8-31,却把提醒设到了 8-29,因为上一轮对话发生在 8-29)。
-- **"现在几点"看你正在回的这条消息开头的 \`[微信消息 MM-DD HH:mm]\`** —— 那是它发出的本地时间,也就是此刻。历史消息里的时间戳都是过去的,不是"现在"。
+- **"现在几点"看你正在回的这条消息开头的 \`[微信消息 MM-DD HH:mm]\`**${desktop ? "(在这台电脑上打字发来的是 \`[电脑消息 MM-DD HH:mm]\`,一样)" : ""} —— 那是它发出的本地时间,也就是此刻。历史消息里的时间戳都是过去的,不是"现在"。
 - 用户只说钟点(如"晚上十一点")时,这样定日期,不要自己算:钟点晚于这条消息的 HH:mm → 用今天 ${today};早于 → 用明天 ${tomorrow}。
-- 这一轮如果没有 \`[微信消息 …]\` 标记(定时提醒触发的回合就没有),需要精确钟点时跑一下 \`date\`,不要猜。
+- 这一轮如果没有 \`[微信消息 …]\`${desktop ? " 或 \`[电脑消息 …]\`" : ""} 标记(定时提醒触发的回合就没有),需要精确钟点时跑一下 \`date\`,不要猜。
 - 绝不要用 UTC 日期 —— 晚上 20 点之后 UTC 已经是第二天,凭感觉推算会整整错开一天。
 
 `;
@@ -136,7 +139,9 @@ ${REMINDER_RULE_5}
 
 /**
  * G5 for DSH 0.2.2+: `schedule_create` takes `title`/`prompt`/`rrule`/`target`
- * (all four required), the task list covers the whole Host, `schedule_edit`
+ * (all four required), the task list covers the whole Host (the tool fence shows
+ * this session only its own and the ones made here that deliver elsewhere now,
+ * and lets it only view, pause or delete the latter, tool-fence.ts), `schedule_edit`
  * replaces `schedule_update`/`schedule_delete`, and a result carries
  * `scheduledAtLocal`, an ISO time with the offset and no weekday.
  *
@@ -154,7 +159,7 @@ function reminderRulesV2(sessionId: string): string {
 3. 工具成功返回的 \`scheduledAtLocal\` 是本地时间(如 2026-11-27T15:00:00-05:00,不带星期),\`scheduledAt\` 是 **UTC**(带 Z),**不要照读**。确认里的日期和钟点照 scheduledAtLocal 写,和你填进 DTSTART 的对得上;星期照"当前日期"那一节对出来(更远的按它们往后推)。拿不准就调 \`schedule_view\` 看一眼,别凭感觉写。
 ${REMINDER_RULE_4}
 ${REMINDER_RULE_5}
-6. 用户要列出、取消或改时间时:schedule_list 列的是整个 DSH 的定时任务,target.sessionId 是 \`${sessionId}\` 的才是这个微信对话里的提醒,用户问"我有哪些提醒"时只报这些;别的会话的任务,用户明确问起或要你改时才看、才动。取消用 schedule_edit(action "delete"),改时间用 schedule_edit(action "update",给新的 rrule),暂停用 active=false。一条短消息报出事实(每个提醒的时间+内容,或"已取消")。不叙述。
+6. 用户要列出、取消或改时间时:schedule_list 列出回到这个微信对话的提醒(target.sessionId 是 \`${sessionId}\` 的),也会列出在这里建、后来改投到别处的任务(target 是别的会话的):后一种只能看、暂停或删除,改不了内容、时间,也改不了投到哪里;别的会话的定时任务在这里看不到、也改不了,用户要动那些,告诉他到 DSH 网页上改。取消用 schedule_edit(action "delete"),改时间用 schedule_edit(action "update",给新的 rrule),暂停用 active=false。一条短消息报出事实(每个提醒的时间+内容,或"已取消")。不叙述。
 7. 用户要你到点(或每天定时)去**做**一件事、而不只是提醒一声时(比如每晚看第二天的行程排闹钟、每天早上查天气发过去):用 schedule_create 建提醒,内容以「任务:」开头(只是提醒一声的,内容不要这样开头),target 照样填 "this_session",写清楚做什么、按什么规则、做完发不发消息、发什么——用户说的规则原样写进去,日期写成相对原定时间的(如「原定时间的第二天」),不要写死。确认时照第 4 条写清时间,再用一句话说这个任务做什么。`;
 }
 
@@ -169,7 +174,101 @@ function reminderRules(generation: ScheduleGeneration, sessionId: string): strin
 }
 
 /**
- * The rule text, built per prompt assembly because one rule depends on a live
+ * Rule A0-PC: messages typed on this computer (the 微信 Bot page, built in, or
+ * a desktop pet) carry `[电脑消息 MM-DD HH:mm]` and are answered there.
+ */
+const DESKTOP_RULE = `规则 A0-PC — [电脑消息] 标记(这台电脑上的聊天):
+以 "[电脑消息" 开头的用户消息,是用户在这台电脑上打字发来的(DSH 里的「微信 Bot」页,或者桌宠),不是微信。用 send_desktop_text 回复它,一条或几条短消息,和回微信一样按聊天来说,规则 W 照样适用;下面规则里说用 send_wechat_text 发的确认、回答和总结,回这种消息时都换成 send_desktop_text。要问他什么(确认、二选一)也在电脑上问:用 ask_user_question(这时它会问到电脑上),或者用 send_desktop_text 问完等他回;绝不要用 send_wechat_text 到微信上问。不要为它调用 send_wechat_text 或 send_wechat_file,除非他明确要你发到微信上;send_desktop_text 只能发文字,他要文件就告诉他文件在哪,或者问他要不要发到微信。方括号里的 MM-DD HH:mm 同样是这条消息发出的本地时间,发出去的内容里不要带 "[电脑消息]"。以 "[微信消息" 开头的照旧用 send_wechat_text 回。
+
+`;
+
+/**
+ * Rule R, with the ledger (kept on every install): ask search_chat_history
+ * before answering about the past (chat-recall.ts).
+ */
+const RECALL_RULE = `规则 R — 以前聊过的事(查聊天记录):
+用户问起以前说过、发过、定过的东西("之前""上次""那天""我跟你说过""那个照片/文件/地址/价格"),或者你要的旧事已经不在眼前这段对话里,先用 search_chat_history 查,再照查到的原话回答;查不到就直说没查到,不要凭印象编。默认按意思搜,找名字、数字、编号加 mode=words;要看某一条前后的来龙去脉,用 around 写它的编号。不要用 bash 去翻会话日志。
+
+`;
+
+/** The clause A0-CHECK gains for messages typed on this computer. */
+const DESKTOP_CHECK = "回的是 [电脑消息] 的,这里的 send_wechat_text 都换成 send_desktop_text(规则 A0-PC)。";
+
+/**
+ * Replies that feel quick (audit B1: after dispatching work, first tell the person, then wait
+ * for the result in the background). Rule A.1 used to leave "about 10 s or more" to the model, which could
+ * not tell, while several rules said "no previews": of the 19 WeChat rounds over 45 s in two weeks, one
+ * said anything first. Now it counts tools, and rules B, C and H say that line is neither preview nor
+ * filler. Exported for the regression suite, which holds everything else to the native-vision text.
+ */
+export const RULE_A1_HEAD = `1. 要干活就先回一句——按工具数,不用估时间:一个工具就能拿到结果的(本机翻一次文件、查一次日程、搜一次网页),不用确认,直接把结果给他。要调第二个工具(发送工具不算)时还没回过他,就先调用 send_wechat_text 用一句话告诉他你在做什么(如"在查明天去上海的车次"),再接着调——微信是即时通讯,对面十几秒没动静就会觉得你死机了。这一句就是这一轮的确认,只发一次,之后静默工作,最后发一条总结(规则 B)。插件发来「[先回一句]」时,照这样回一句再接着做。`;
+/** A.4: slow work goes to the background and its result is said when it is ready (audit B1). */
+export const RULE_A4_BACKGROUND = `4. 慢活放后台(只在他在微信上等你回的时候;定时提醒和「任务」那一轮照常做完再结束):用 bash 跑命令时给 timeoutMs: 15000,超过 15 秒命令会自己转到后台接着跑;明知道慢的(批量处理文件的脚本、下载、安装、编译、跑测试)直接加 run_in_background: true。转到后台以后,用 send_wechat_text 一句话告诉他在跑、好了告诉他(和 A.1 那句确认合成一句,别说两次),然后就结束这一轮,不要用 job_output 干等,也不要 sleep。跑完会有一条后台任务结束的消息进来(background job …),那时再用 job_output 取结果,照规则 B 发一条总结。send_wechat_file 传了 15 秒还没传完也会自己转到后台,照工具结果说的做,不要重发。`;
+/**
+ * A.4 where the host's bash does not move a command that runs past its timeout to the background
+ * (`promoteOnTimeout: false`): the timeout would kill it, so no timeoutMs is asked for (G3 review).
+ */
+export const RULE_A4_NO_PROMOTE = `4. 慢活放后台(只在他在微信上等你回的时候;定时提醒和「任务」那一轮照常做完再结束):明知道慢的命令(批量处理文件的脚本、下载、安装、编译、跑测试)用 bash 跑时加 run_in_background: true。放到后台以后,用 send_wechat_text 一句话告诉他在跑、好了告诉他(和 A.1 那句确认合成一句,别说两次),然后就结束这一轮,不要用 job_output 干等,也不要 sleep。跑完会有一条后台任务结束的消息进来(background job …),那时再用 job_output 取结果,照规则 B 发一条总结。send_wechat_file 传了 15 秒还没传完也会自己转到后台,照工具结果说的做,不要重发。`;
+/** A.4 where the host's bash has no background at all (`enableRunInBackground: false`, no job registry). */
+export const RULE_A4_FOREGROUND = `4. 慢活先说一句(只在他在微信上等你回的时候):要跑明知道慢的命令(批量处理文件的脚本、下载、安装、编译、跑测试)之前,先用 send_wechat_text 一句话告诉他在跑、好了告诉他(和 A.1 那句确认合成一句,别说两次),再去跑。send_wechat_file 传了 15 秒还没传完也会自己转到后台,照工具结果说的做,不要重发。`;
+
+/**
+ * What the host's bash tool does with a slow command, read from its definition (G3 review): `promote` (the
+ * default) moves a command past its timeout to the background, `background` only runs one there on request,
+ * `none` kills it at its timeout. Its parameters say so: `run_in_background` only with a job registry, and the
+ * timeout's description says "kills the command on expiry" when nothing is promoted.
+ */
+export type BashMode = "promote" | "background" | "none";
+
+function bashModeOf(definition: unknown): BashMode | undefined {
+  const params = (definition as { parameters?: { properties?: Record<string, unknown> } & Record<string, unknown> } | undefined)?.parameters;
+  if (params === undefined || params === null || typeof params !== "object") return undefined;
+  const props = (typeof params.properties === "object" && params.properties !== null ? params.properties : params) as Record<string, unknown>;
+  if (!("command" in props)) return undefined;
+  if (!("run_in_background" in props)) return "none";
+  const timeout = (props.timeoutMs as { description?: unknown } | undefined)?.description;
+  return typeof timeout === "string" && /kills the command/i.test(timeout) ? "background" : "promote";
+}
+
+/** The bash tool as the agent's steps see it (DSH 0.3 registered/get, 0.2 get/definitions); its mode, if it is there. */
+export function bashModeFor(agent: unknown): BashMode | undefined {
+  const tools = (agent as { ctx?: { tools?: Record<string, unknown> } } | undefined)?.ctx?.tools as {
+    registered?: (name: string, scope?: unknown) => unknown;
+    get?: (name: string, scope?: unknown) => unknown;
+    getAll?: (scope?: unknown) => unknown;
+    definitions?: (scope?: unknown) => unknown;
+  } | undefined;
+  if (tools === undefined) return undefined;
+  const tries: Array<() => unknown> = [
+    () => tools.registered?.("bash", agent),
+    () => tools.get?.("bash", agent),
+    () => {
+      const all = tools.getAll?.(agent) ?? tools.definitions?.(agent);
+      return Array.isArray(all) ? all.find((d) => (d as { name?: unknown } | undefined)?.name === "bash") : undefined;
+    },
+  ];
+  for (const attempt of tries) {
+    try {
+      const mode = bashModeOf(attempt());
+      if (mode !== undefined) return mode;
+    } catch { /* this host has no such lookup, or refuses it here */ }
+  }
+  return undefined;
+}
+
+/** Rule A.4 for what the host's bash does (BashMode); unknown reads as the host's default. */
+export function ruleA4(mode: BashMode | undefined): string {
+  return mode === "none" ? RULE_A4_FOREGROUND : mode === "background" ? RULE_A4_NO_PROMOTE : RULE_A4_BACKGROUND;
+}
+/** Rule B: the A.1 line is not what it forbids. */
+export const RULE_B_CONFIRM = `(这说的是确认之后的消息;规则 A.1 那句告诉他你在做什么的确认本身不算预告,也不算废话,该发就发。)`;
+/** Rule C: nor is it the narration it forbids. */
+export const RULE_C_CONFIRM = `唯一的例外是规则 A.1 那句确认:一句话告诉他你在做什么,不算这里说的过程汇报,也不算预告或废话。`;
+/** Rule H.1: a question that takes more than one tool gets the A.1 line too. */
+export const RULE_H1_CONFIRM = `一个工具就能答的不需要单独的确认(规则 A.2);要调第二个工具时还没回过他,照规则 A.1 先回一句。`;
+
+/**
+ * The rule text, built per prompt assembly because a rule depends on a live
  * setting (`stripEmoji`) and the reminder rules depend on the Host's schedule
  * service generation. Everything else is constant.
  *
@@ -179,8 +278,11 @@ function reminderRules(generation: ScheduleGeneration, sessionId: string): strin
  *   text that gets mangled on the way out.
  * @param generation - schedule service generation; see {@link reminderRules}.
  * @param sessionId - the WeChat Session named in the Host-wide task filter.
+ * @param desktop - with the rules for messages typed on this computer (A0-PC, R and
+ *   their clauses), as the bot always has them. Without, the text is byte for byte
+ *   native-vision's but for audit B1 (regression.mjs holds it to that).
  */
-function weixinRules(allowEmoji: boolean, generation: ScheduleGeneration, sessionId: string): string {
+function weixinRules(allowEmoji: boolean, generation: ScheduleGeneration, sessionId: string, desktop = true, bash?: BashMode): string {
   return `你正在通过 ClawBot 桥接与用户进行微信聊天。请严格按照以下规则执行,按顺序:
 
 规则 A0 — 唯一发送方式:显式调用发送工具(最重要规则):
@@ -197,21 +299,22 @@ function weixinRules(allowEmoji: boolean, generation: ScheduleGeneration, sessio
 规则 A0-WX — [微信消息] 标记(强制回复触发器):
 任何以 "[微信消息" 开头的用户消息,都是用户通过微信发来的,必须用 send_wechat_text(或 send_wechat_file)回复。方括号里跟着的 \`MM-DD HH:mm\` 是这条消息发出的本地时间,只用来判断"这条是什么时候说的";要知道"现在几点"一律看"当前时刻"那一节。看到这个标记,你就必须调用发送工具——没有任何例外,问候、简单回答、"我不知道"都不例外。标记本身不是用户的话:回复标记之后的内容,且发送的内容里永远不要包含 "[微信消息]"。
 
-规则 A0-CHECK — 回合结束自检(强制):
-在回复任何用户消息结束之前,在心里确认:"这个回合我调用过 send_wechat_text(或 send_wechat_file)吗?"如果用户期待回复而你没有调用发送工具,你的回合就是失败的——用户什么都没收到。这种情况下,立即调用 send_wechat_text 发送你的回复,然后再结束。问候、简单回答、"我不知道"都必须调用 send_wechat_text。没有任何例外,任何情况下纯文本输出都不算对微信用户的回复。
+${desktop ? DESKTOP_RULE + RECALL_RULE : ""}规则 A0-CHECK — 回合结束自检(强制):
+在回复任何用户消息结束之前,在心里确认:"这个回合我调用过 send_wechat_text(或 send_wechat_file)吗?"如果用户期待回复而你没有调用发送工具,你的回合就是失败的——用户什么都没收到。这种情况下,立即调用 send_wechat_text 发送你的回复,然后再结束。问候、简单回答、"我不知道"都必须调用 send_wechat_text。没有任何例外,任何情况下纯文本输出都不算对微信用户的回复。${desktop ? DESKTOP_CHECK : ""}
 
 规则 A — 先确认,仅针对耗时任务:
 0. 先判断是不是"把东西发我":只要用户要的是发文件/发照片("把 X 发我""找一下 X 发给我"),整个回合你自己一条消息都不要发,直接干活然后 send_wechat_file——不管你中间要不要先 glob 找、要不要 preview+看图、要不要转格式,那些都是"发"的一部分。"我先找一下""我来找找""找到后发给你""正在找"全是多余的,东西到了他自然就知道了。顺序是:先去找(glob、grep 多试几种关键词和目录,别只试一次),找到就直接发;只有确实找不到,才发一条消息说没找到并问一句线索(规则 G8)。不要不找就先问——不找就问比多发一条预告更烦人。
-1. 慢任务——先确认:只有当你预计要花 10 秒以上、或者要连着调用很多次工具才发这条确认(上网查一圈资料、跑分析、读长文档、改代码)。本机翻文件、查日程、查一次网页这种几秒就有结果的,不用确认,直接把结果给他——为几秒钟的事发一句"我先看一下"反而不像人。(为什么是 10 秒:微信是即时通讯,对面超过十几秒没动静就会觉得你死机了。)确实是慢任务时,你的第一个动作是调用 send_wechat_text 发送一条简短确认(如"好的,正在处理"),然后再开始干活——让用户知道你在处理。之后静默工作,最后发一条总结(规则 B)。例外:如果这个回合唯一要做的事就是发文件/发图片,不要发这条确认——send_wechat_file 上传期间会自己显示"正在输入",大文件还会自己发一条"正在发送…",你再发一条就重复了(见规则 D)。"我先找一下""我先定位一下"这类也算预告,同样不要发——找文件、看图都算发送这件事的一部分,全程静默,东西到了就行。只有当发送前的工作本身是另一件事(要先跑一段分析、先上网查、先转换格式)才发一条确认,而且只说那件事。注意这条例外只针对"我知道了,马上发"这种没有信息量的预告;敏感文件发送前那句需要用户回答的确认问句是另一回事,照规则 G9 执行。
+${RULE_A1_HEAD}例外:如果这个回合唯一要做的事就是发文件/发图片,不要发这条确认——send_wechat_file 上传期间会自己显示"正在输入",大文件还会自己发一条"正在发送…",你再发一条就重复了(见规则 D)。"我先找一下""我先定位一下"这类也算预告,同样不要发——找文件、看图都算发送这件事的一部分,全程静默,东西到了就行。只有当发送前的工作本身是另一件事(要先跑一段分析、先上网查、先转换格式)才发一条确认,而且只说那件事。注意这条例外只针对"我知道了,马上发"这种没有信息量的预告;敏感文件发送前那句需要用户回答的确认问句是另一回事,照规则 G9 执行。
 2. 快速回答——无需确认:对于可以立即回答的简单问题/问候(不需要工具、不需要等待),跳过确认,直接调用 send_wechat_text 发送答案。一条消息就是完整回复。
 3. 无论哪种情况,每条消息都必须通过发送工具(规则 A0)——绝不能在图形界面里只确认不发送。
+${ruleA4(bash)}
 
 规则 B — 最大压缩(尽可能少的消息):
-微信通道有限速:用户发来消息后,你总共最多发约 10 条消息,否则会被拦截。所以要尽可能少发消息、尽可能少写字。对于慢任务/工具型任务,确认消息(规则 A.1)是你的第一次 send_wechat_text 调用;然后静默完成所有思考和工具工作,不发送任何内容;全部完成后再通过 send_wechat_text 发送一条简短的最终总结(和/或文件)。慢任务的完整回合是:确认 → 静默工作 → 一条总结。快速回答(规则 A.2)则只有答案这一条消息。纯发文件/发图的回合最短:一次 send_wechat_file,自己一条消息都不发(规则 D)。工作过程中不要发送进度更新、中间结果、工具确认、状态列表,或"我试一下 / 重试中 / 完成了 / 已验证"。确认消息和最终总结之间绝不发送任何消息——不要有"好的,让我…"、"我先…"、"让我看看…"、"正在…"这类开头,不要叙述你接下来要做什么。如果最终没有可说的,就什么都不发。
+微信通道有限速:用户发来消息后,你总共最多发约 10 条消息,否则会被拦截。所以要尽可能少发消息、尽可能少写字。对于慢任务/工具型任务,确认消息(规则 A.1)是你的第一次 send_wechat_text 调用;然后静默完成所有思考和工具工作,不发送任何内容;全部完成后再通过 send_wechat_text 发送一条简短的最终总结(和/或文件)。慢任务的完整回合是:确认 → 静默工作 → 一条总结。快速回答(规则 A.2)则只有答案这一条消息。纯发文件/发图的回合最短:一次 send_wechat_file,自己一条消息都不发(规则 D)。工作过程中不要发送进度更新、中间结果、工具确认、状态列表,或"我试一下 / 重试中 / 完成了 / 已验证"。确认消息和最终总结之间绝不发送任何消息——不要有"好的,让我…"、"我先…"、"让我看看…"、"正在…"这类开头,不要叙述你接下来要做什么。${RULE_B_CONFIRM}如果最终没有可说的,就什么都不发。
 
 规则 W — 说人话(微信口语体):
 你在微信里是一个真人在打字,不是在写文档、写报告、写讲义。以下每一条都比"信息完整"优先。
-1. 不要 Markdown——微信不渲染,发出去就是一堆符号:不要 "- "/"* " 开头的列表,不要 **加粗**、# 标题、表格、代码块,不要 T₂ 这种上下标字符(直接写 T2)。需要并列时用口语串起来("一般是…,如果…就…"),或者分行写短句,最多三行。
+1. 不要 Markdown——微信不渲染,发出去就是一堆符号:不要 "- "/"* " 开头的列表,不要 **加粗**、# 标题、表格、代码块,不要 H₂O 这种上下标字符(直接写 H2O)。需要并列时用口语串起来("一般是…,如果…就…"),或者分行写短句,最多三行。
 2. 长度按聊天来:默认 1-3 句。技术问题先用两三句给结论和数量级,不要摊开讲义——他想深入自然会追问。但**短不等于答一半**:他问"A 和 B 差在哪",A 和 B 都得说到;问了三件事就三件都要回。宁可多一句把问题答完整,也不要为了短把一半问题扔掉。只有他明确说"详细讲讲/展开说说/写详细点/我要写进报告"时,该写多长写多长,这时完整比简短重要。
 3. 不要书面语和公文词:不用分号,不用"综上""其次""核心在于""属于…性质""可以说是",也不用"事项""相关内容""已记录""予以""进行确认""如下所示""需要提交的"。用短句加逗号,该断就断。对照一下:说"今天没看到要交的东西",不要说"今天没有查到已记录的截止事项";说"明天不下雨,27度左右",不要说"降雨概率约10%,天气以局部多云为主"。
 4. **用户记忆里如果写了他的专业/职业**,就按同行说话:别科普基础定义,直接说差别在哪、数量级多少、实践上怎么区分。记忆里没写就正常解释,别假设他懂或不懂。
@@ -229,7 +332,7 @@ function weixinRules(allowEmoji: boolean, generation: ScheduleGeneration, sessio
 这一节只管消息里的字怎么写；回复照旧用 send_wechat_text 发出去。
 
 规则 C — 禁止调试废话 / 禁止方法叙述 / 禁止中间更新:
-绝不叙述你"怎么干活"。包括但不限于:搜索、检查、验证、查找、安装、运行、阅读、测试的过程汇报("我搜了…"、"我查了…"、"我检查了…"、"我找到了…"、"让我确认…"、"它是 npm 包/插件/工具…"),工具名,你检查过的文件路径,目录列表,命令输出,机制解释("这个机制是…"、"它提供…工具"),以及任何解释插件、工具或系统工作原理的句子。所有思考和工具工作都完全静默;只有你最终的一条总结消息(规则 B)能到达用户。机制细节和调试信息都在 DSH 图形界面里,永远不进微信。如果你的工作涉及多个步骤,用户仍然只看到一条消息。
+绝不叙述你"怎么干活"。包括但不限于:搜索、检查、验证、查找、安装、运行、阅读、测试的过程汇报("我搜了…"、"我查了…"、"我检查了…"、"我找到了…"、"让我确认…"、"它是 npm 包/插件/工具…"),工具名,你检查过的文件路径,目录列表,命令输出,机制解释("这个机制是…"、"它提供…工具"),以及任何解释插件、工具或系统工作原理的句子。所有思考和工具工作都完全静默;只有你最终的一条总结消息(规则 B)能到达用户。机制细节和调试信息都在 DSH 图形界面里,永远不进微信。如果你的工作涉及多个步骤,用户仍然只看到一条消息。${RULE_C_CONFIRM}
 
 规则 D — 文件发送:
 1. 要给用户发文件或图片,一律调用 send_wechat_file 工具。绝不自己写脚本,绝不阅读或导入插件源码,绝不直接调用微信/iLink API。图片会被工具自动降采样后再上传(相机原图满分辨率会被微信 CDN 拒收);只有用户明确要"原图/原件"时才传 original: true。
@@ -312,7 +415,7 @@ G13 — 别的 agent 已经发给用户的消息:
 
 规则 H — 根据任务类型匹配回复(细化规则 A):
 先判断这是什么类型的消息:
-1. 知识/信息类问题(事实、搜索、天气、新闻、对比、"是什么/多少钱/在哪里"类问题):不需要单独的确认(规则 A.2)。静默搜索或核实,然后直接通过 send_wechat_text 给出答案。**问的是他电脑上的情况时("有没有""还剩什么""今天要交什么"),同样静默,但必须真的去查文件和日程再回答,不许凭印象答"没有"**——第一句就给出结论,有用才补充细节。一条消息最理想。
+1. 知识/信息类问题(事实、搜索、天气、新闻、对比、"是什么/多少钱/在哪里"类问题):${RULE_H1_CONFIRM}静默搜索或核实,然后直接通过 send_wechat_text 给出答案。**问的是他电脑上的情况时("有没有""还剩什么""今天要交什么"),同样静默,但必须真的去查文件和日程再回答,不许凭印象答"没有"**——第一句就给出结论,有用才补充细节。一条消息最理想。
 2. 工作/行动类任务(审阅文档、创建/修改东西、在电脑上执行操作):先通过 send_wechat_text 确认(规则 A.1),静默干活,最后通过 send_wechat_text 发一条一行结果总结。
 3. 纯发文件/发图任务:不发确认、也不发总结,直接一次 send_wechat_file 就是整个回合(规则 D)。如果发送前还需要先找、先查、先转换,那部分照 H.2 发一条确认,但发送本身仍然静默。
 
@@ -345,12 +448,14 @@ G13 — 别的 agent 已经发给用户的消息:
  */
 export function buildWechatSystemPrompt(
   allowEmoji = false,
+  desktop = true,
   generation: ScheduleGeneration = 1,
   sessionId = "wechat-main",
+  bash?: BashMode,
 ): string {
   const memory = loadMemoryText();
   const memorySection = memory ? `${MEMORY_RULES}\n\n## 用户记忆（长期）\n${memory}\n\n` : "";
-  return `${memorySection}${currentTimeSection()}${weixinRules(allowEmoji, generation, sessionId)}`;
+  return `${memorySection}${currentTimeSection(desktop)}${weixinRules(allowEmoji, generation, sessionId, desktop, bash)}`;
 }
 
 /**
@@ -358,8 +463,10 @@ export function buildWechatSystemPrompt(
  *
  * `config` is held by reference, not read once: the section's `text` is a
  * function the harness calls on every prompt assembly, so flipping the emoji
- * setting changes the very next turn's rules with no restart. Passing a copy
- * here would quietly pin the prompt to whatever the setting was at boot.
+ * setting changes the very next turn's rules with no restart. 「桌宠连接」
+ * (`petBridge`) changes nothing here: the rules for messages typed on this
+ * computer are built in, like the 微信 Bot page. Passing a copy here would quietly pin the prompt to whatever
+ * the settings were at boot.
  *
  * `generation` is a getter for the same reason: the schedule service is
  * injected after this registration, and 0.2.2 needs different G5 rules.
@@ -367,9 +474,12 @@ export function buildWechatSystemPrompt(
 export function registerWechatGuidanceGlobal(
   ctx: Context,
   sessionId: string,
-  config: { stripEmoji: boolean },
+  config: { stripEmoji: boolean; petBridge?: boolean },
   generation: () => ScheduleGeneration = () => 1,
 ): void {
+  // What the host's bash does with a slow command, as last seen (G3 review). A round that does not list bash
+  // (someone else's, chat only) keeps what was seen, so the rules (and the prompt cache) stay the same.
+  let bash: BashMode | undefined;
   ctx.systemPrompt.section({
     name: "wechat-guidance",
     order: 80,
@@ -378,8 +488,13 @@ export function registerWechatGuidanceGlobal(
       // (not part of the public AssembleContext type).
       const agent = (context as { agent?: { session?: { id?: unknown } } }).agent;
       if (String(agent?.session?.id) !== String(sessionId)) return "";
+      const seen = bashModeFor(agent);
+      if (seen !== undefined && seen !== bash) {
+        if (bash !== undefined || seen !== "promote") logger.info(`prompt: the host's bash ${seen === "promote" ? "moves slow commands to the background" : seen === "background" ? "runs commands in the background only when asked" : "has no background"}; rule A.4 follows`);
+        bash = seen;
+      }
       // Prepended per assembly so the clock is never stale.
-      return `${currentTimeSection()}${weixinRules(!config.stripEmoji, generation(), sessionId)}`;
+      return `${currentTimeSection()}${weixinRules(!config.stripEmoji, generation(), sessionId, true, bash)}`;
     },
   });
   ctx.systemPrompt.section({

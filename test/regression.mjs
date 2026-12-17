@@ -124,9 +124,14 @@ function check(name, ok, detail) {
   // absence, which is the check working: a field can only be called hot if some
   // file here reads it live.
   const sources = ["src/index.ts", "src/bridge.ts", "src/inbound.ts", "src/tool.ts", "src/approvals.ts",
-    "src/prompt.ts", "src/mcp-route.ts", "src/claude-peer.ts", "src/codex-peer.ts", "src/mac-calendar.ts",
+    "src/prompt.ts", "src/mcp-route.ts", "src/claude-peer.ts", "src/codex-peer.ts", "src/mac-calendar.ts", "src/pet-route.ts",
     // tasks.ts (11-21): dispatch_task reads taskProvider / taskModel / taskEffort at each dispatch.
-    "src/tasks.ts"]
+    "src/tasks.ts",
+    // client.js: the 微信 Bot page reads chatName from the live form when its chat view opens.
+    "src/client.js",
+    // inbox.ts: each round reads inbox / inboxParallel / inboxPerRound / inboxVaults / inboxName, and a flip of
+    // inbox or inboxEvery re-times the rounds; inbox-route.ts checks inbox on every request.
+    "src/inbox.ts", "src/inbox-route.ts"]
     .filter((f) => existsSync(join(ROOT, f)))
     .map((f) => readFileSync(join(ROOT, f), "utf-8")).join("\n");
   for (const field of HOT_FIELDS) {
@@ -238,6 +243,91 @@ function check(name, ok, detail) {
     /look_at_image/.test(strict) && !/preview_wechat_image/.test(strict));
 }
 
+// ---------------------------------------- the prompt is what it was, but for what was meant to change
+// The fixture is the WeChat guidance section rendered by native-vision bb9c040's own build (both
+// emoji settings), dates normalised. The live section must match it byte for byte once the parts
+// meant to change are set aside: audit B1's rule edits, and the rules for messages typed on this
+// computer (rule A0-PC, rule R and their clauses), which are built in like the 微信 Bot page (A7) and
+// do not follow 「桌宠连接」.
+{
+  const prompt = await import(join(ROOT, "lib/prompt.js"));
+  const { registerWechatGuidanceGlobal } = prompt;
+  const fixture = JSON.parse(readFileSync(join(ROOT, "test/fixtures/wechat-guidance-native-vision.json"), "utf-8"));
+  // Audit B1 changed rules A.1, A.4, B, C and H.1 on purpose (replies that feel quick): those edits, each
+  // found exactly once, are applied to the fixture; everything else must still be native-vision's.
+  const quickReply = (text) => {
+    const edits = [
+      [/1\. 慢任务——先确认:[\s\S]*?之后静默工作,最后发一条总结\(规则 B\)。/g, prompt.RULE_A1_HEAD],
+      ["3. 无论哪种情况,每条消息都必须通过发送工具(规则 A0)——绝不能在图形界面里只确认不发送。",
+        `3. 无论哪种情况,每条消息都必须通过发送工具(规则 A0)——绝不能在图形界面里只确认不发送。\n${prompt.RULE_A4_BACKGROUND}`],
+      ["不要叙述你接下来要做什么。", `不要叙述你接下来要做什么。${prompt.RULE_B_CONFIRM}`],
+      ["如果你的工作涉及多个步骤,用户仍然只看到一条消息。", `如果你的工作涉及多个步骤,用户仍然只看到一条消息。${prompt.RULE_C_CONFIRM}`],
+      ["不需要单独的确认(规则 A.2)。", prompt.RULE_H1_CONFIRM],
+    ];
+    let out = text;
+    let applied = 0;
+    for (const [from, to] of edits) {
+      const found = typeof from === "string" ? out.split(from).length - 1 : (out.match(from) ?? []).length;
+      if (found === 1) applied += 1;
+      out = typeof from === "string" ? out.split(from).join(to) : out.replace(from, () => to);
+    }
+    return { text: out, applied, all: edits.length };
+  };
+  const strictFixture = quickReply(fixture.strict);
+  const looseFixture = quickReply(fixture.loose);
+  check("B1: each change to rules A, B, C and H is found exactly once in the native-vision text",
+    strictFixture.applied === strictFixture.all && looseFixture.applied === looseFixture.all
+      && typeof prompt.RULE_A1_HEAD === "string" && /要调第二个工具/.test(prompt.RULE_A1_HEAD),
+    `${strictFixture.applied}/${strictFixture.all}, ${looseFixture.applied}/${looseFixture.all}`);
+  const sections = new Map();
+  const config = { stripEmoji: true, petBridge: false };
+  registerWechatGuidanceGlobal({ systemPrompt: { section: (s) => sections.set(s.name, s) } }, "wechat-main", config);
+  const render = () => sections.get("wechat-guidance").text({ agent: { session: { id: "wechat-main" } } });
+  const normalize = (text) => text
+    .replace(/\d{4}-\d{2}-\d{2}\(周[一二三四五六日]\)/g, "YYYY-MM-DD(周X)")
+    .replace(/\d{4}-\d{2}-\d{2}/g, "YYYY-MM-DD");
+  const firstDiff = (a, b) => {
+    let i = 0;
+    while (i < a.length && a[i] === b[i]) i += 1;
+    return `first difference at ${i}: ${JSON.stringify(a.slice(i, i + 40))} vs ${JSON.stringify(b.slice(i, i + 40))}`;
+  };
+  const strictOff = normalize(render());
+  config.stripEmoji = false;
+  const looseOff = normalize(render());
+  config.petBridge = true;
+  const looseOn = normalize(render());
+  config.stripEmoji = true;
+  const strictOn = normalize(render());
+  // Each of the computer's four parts, found exactly once and set aside.
+  const withoutComputer = (text) => {
+    const parts = [
+      "(在这台电脑上打字发来的是 `[电脑消息 MM-DD HH:mm]`,一样)",
+      " 或 `[电脑消息 …]`",
+      /规则 A0-PC — [\s\S]*?\n\n(?=规则 A0-CHECK)/g,
+      "回的是 [电脑消息] 的,这里的 send_wechat_text 都换成 send_desktop_text(规则 A0-PC)。",
+    ];
+    let out = text;
+    let found = 0;
+    for (const part of parts) {
+      const n = typeof part === "string" ? out.split(part).length - 1 : (out.match(part) ?? []).length;
+      if (n === 1) found += 1;
+      out = typeof part === "string" ? out.split(part).join("") : out.replace(part, "");
+    }
+    return { text: out, found };
+  };
+  const strictBare = withoutComputer(strictOff);
+  const looseBare = withoutComputer(looseOff);
+  check("the WeChat guidance is byte for byte native-vision's, but for audit B1 and the computer's rules (emoji stripped)",
+    fixture.timeZone === "America/New_York" && strictBare.found === 4 && strictBare.text === strictFixture.text,
+    `${strictBare.found}/4 parts; ${firstDiff(strictBare.text, strictFixture.text)}`);
+  check("…and with emoji allowed", looseBare.found === 4 && looseBare.text === looseFixture.text, firstDiff(looseBare.text, looseFixture.text));
+  check("rule A0-PC and rule R are in the guidance with 「桌宠连接」 off, and the switch changes nothing (A7)",
+    /规则 A0-PC/.test(strictOff) && /规则 R — /.test(strictOff) && /search_chat_history/.test(strictOff)
+      && strictOn === strictOff && looseOn === looseOff);
+  check("the desktop = false prompt (scripts, fixtures) has none of the computer's rules",
+    !/电脑消息|send_desktop_text|A0-PC/.test(prompt.buildWechatSystemPrompt(false, false)));
+}
+
 // ------------------------------------------------------- vision probe honesty
 // The vision line exists so a photo that was not attached can be diagnosed
 // without asking for another photo. It reads `currentRoute()`, whose first
@@ -345,7 +435,7 @@ function check(name, ok, detail) {
 
   // DSH 0.2.2 renamed the tools and rebuilt the parameters; the guidance has to
   // follow the Host the plugin runs on, not the one it was written against.
-  const modern = buildWechatSystemPrompt(false, 2, "wechat-main");
+  const modern = buildWechatSystemPrompt(false, false, 2, "wechat-main");
   check("0.2.2 guidance teaches the two-line rrule form",
     /DTSTART;TZID=时区:YYYYMMDDTHHMMSS/.test(modern) && /RRULE:FREQ=DAILY;COUNT=1/.test(modern) && /RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR/.test(modern));
   check("0.2.2 guidance requires target this_session, for reminders and tasks",
@@ -353,9 +443,9 @@ function check(name, ok, detail) {
   check("0.2.2 guidance reads scheduledAtLocal (no weekday in it) instead of the UTC scheduledAt",
     /scheduledAtLocal` 是本地时间\(如 2026-11-27T15:00:00-05:00,不带星期\)/.test(modern) && !/填 `at` 的日期/.test(modern)
       && !/after_seconds/.test(modern) && !/"当前时刻"/.test(modern.slice(modern.indexOf("G5 — "), modern.indexOf("G6 — "))));
-  check("0.2.2 guidance: the list covers all of DSH, this session's reminders are the ones targeting it, schedule_edit changes them",
-    /schedule_edit\(action "delete"\)/.test(modern) && /target\.sessionId 是 `wechat-main` 的才是这个微信对话里的提醒/.test(modern)
-      && /别的会话的任务,用户明确问起或要你改时才看、才动/.test(modern));
+  check("0.2.2 guidance: the list shows this session's own reminders (the ones targeting it) and the ones made here that deliver elsewhere now (view, pause, delete only), schedule_edit changes its own, other sessions' are changed in the web UI",
+    /schedule_edit\(action "delete"\)/.test(modern) && /schedule_list 列出回到这个微信对话的提醒\(target\.sessionId 是 `wechat-main` 的\),也会列出在这里建、后来改投到别处的任务\(target 是别的会话的\):后一种只能看、暂停或删除,改不了内容、时间,也改不了投到哪里;/.test(modern)
+      && /别的会话的定时任务在这里看不到、也改不了,用户要动那些,告诉他到 DSH 网页上改/.test(modern) && !/用户明确问起或要你改时才看、才动/.test(modern) && !/只列出回到这个微信对话/.test(modern));
   {
     const g5 = (text) => text.slice(text.indexOf("G5 — "), text.indexOf("G6 — "));
     const item = (text, n) => g5(text).split("\n").find((line) => line.startsWith(`${n}. `));
@@ -791,10 +881,11 @@ function check(name, ok, detail) {
   // 而原来是一次性传整份 deny —— 于是**一条都没生效**,send_message 又回到了
   // bot 的工具表里(那正是 158 步烧掉 4.5M token 的触发器)。
   check("deny list no longer names the renamed tool \"subagent\"",
-    !/^\s+"subagent",$/m.test(bridge),
+    !/^\s+"subagent",$/m.test(bridge) && !/^\s+"subagent",$/m.test(readFileSync(join(ROOT, "src/tool-fence.ts"), "utf-8")),
     "the host renamed it to subagent_fork; an unknown name throws");
+  const fenceSrc = readFileSync(join(ROOT, "src/tool-fence.ts"), "utf-8");
   check("tools are restricted one name at a time",
-    /tools\.restrict\(\{ deny: \[name\] \}\)/.test(bridge),
+    /tools\.restrict\(\{ deny: \[name\] \}\)/.test(fenceSrc) && !/tools\.restrict\(/.test(bridge),
     "one unknown name must not take the whole deny list down with it");
 
   const client = readFileSync(join(ROOT, "lib/client.js"), "utf-8");
@@ -978,18 +1069,11 @@ function check(name, ok, detail) {
     !/\/tmp\//.test(code));
 }
 
-// ------------------------------------ 子代理钉的模型必须在宿主目录里真实存在
+// ------------------------------------ 子代理不钉模型：跟着小bot 的模型（audit SEC-09 / REL-10）
 {
   const index = readFileSync(join(ROOT, "src/index.ts"), "utf-8");
-  const pinned = /registerSubagentModelPolicy\(ctx, \{[\s\S]*?provider: "([^"]+)",\s*model: "([^"]+)"/.exec(index);
-  const catalogSrc = (() => {
-    try { return readFileSync(join(NPX, "@deepseek-ai/dsh-llm-deepseek/lib/index.js"), "utf-8"); }
-    catch { return ""; }
-  })();
-  const builtIn = [...catalogSrc.matchAll(/^\s*id: "([^"]+)",$/gm)].map((m) => m[1]);
-  check(`subagent policy model is in the host's DeepSeek catalog (host ${HOST_VERSION})`,
-    pinned?.[1] === "deepseek-official" && builtIn.includes(pinned?.[2]),
-    `pinned ${pinned?.[1]}/${pinned?.[2]}, catalog [${builtIn.join(", ")}]`);
+  check("subagents are not pinned to another provider's model (they follow the bot's)",
+    !/registerSubagentModelPolicy|subagent-model/.test(index) && !existsSync(join(ROOT, "src/subagent-model.ts")));
 }
 
 // ---------------------------------------------------- 「对方正在输入…」
@@ -1140,39 +1224,42 @@ function check(name, ok, detail) {
     (bridgeSrc.match(/this\.typing\.start\(/g) ?? []).length >= 3);
   check("a tool call other than a reply brings typing back (noteWorking)",
     /event\.type === "tool\/call" && this\.currentSender[\s\S]{0,200}!REPLY_TOOLS\.has\(name\)\) this\.typing\.noteWorking/.test(bridgeSrc));
-  check("talking to the user is not work: text, files and questions keep typing down",
-    /REPLY_TOOLS = new Set\(\["send_wechat_text", "send_wechat_file", "ask_user_question"\]\)/.test(bridgeSrc));
+  // send_desktop_text joined with the desktop pet: a reply in the pet is talking too, not work.
+  check("talking to the user is not work: text, files, questions and desktop replies keep typing down",
+    /REPLY_TOOLS = new Set\(\["send_wechat_text", "send_wechat_file", "ask_user_question", "send_desktop_text"\]\)/.test(bridgeSrc));
   check("typing stops when the queue drains and when a turn nobody drives ends",
     /if \(this\.queue\.length === 0\) \{?\s*this\.typing\.stop\(\)/.test(bridgeSrc)
       && /event\.type === "turn\/end" && !this\.worker\) \{?\s*this\.typing\.stop\(\)/.test(bridgeSrc));
 }
 
 // ------------------------------- 宿主的版本门禁(0.1.7 起):peer 范围要放行宿主
-// 0.2.0-rc.2 上 `^0.1.7-rc.1` 不再成立,门禁把整个 bundle 跳过——微信监听、MCP 路由、
-// 提醒那一行全没了,只在 stderr 留一行 `skipping profile bundle`,dsh 本身照常运行。
+// 范围不含宿主时,门禁把整个 bundle 跳过——微信监听、MCP 路由、提醒那一行全没了,
+// 只在 stderr 留一行 `skipping profile bundle`,dsh 本身照常运行。
 // 这里直接调宿主自己的 evaluatePluginCompatibility。检查的是一张**固定的**版本表
-// (README 写的支持范围)加上当前宿主——只看当前宿主的话,切换前/回滚后桶是 0.1.7,
-// 0.2.0 上会被跳过的 manifest 也能过。
+// (README 和 INSTALL 写的支持范围:2.0.0 起是 0.2.2 到 0.3.x)加上当前宿主——只看当前宿主的话,
+// 别的支持版本上会被跳过的 manifest 也能过。不再支持的版本(0.2.1 及更早)要被挡下:
+// 2.0.0 用到了 0.2.2 才有的接口(会话里的模型选择、新的定时任务工具)。
 {
   const manifest = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8"));
-  const SUPPORTED = ["0.1.7-rc.2", "0.2.0-rc.2", "0.2.0"];
+  const SUPPORTED = ["0.2.2-rc.1", "0.2.2", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0", "0.3.1"];
+  const DROPPED = ["0.1.7-rc.2", "0.2.0-rc.2", "0.2.1-rc.3", "0.2.1"];
   let gate;
   let importError;
   try {
     ({ evaluatePluginCompatibility: gate } = await import(join(NPX, "@deepseek-ai/dsh-app-boot/lib/index.js")));
   } catch (error) { importError = error; }
-  if (typeof gate !== "function") {
-    // The gate arrived with 0.1.7; older hosts have nothing to check.
-    const [, major, minor, patch] = /^(\d+)\.(\d+)\.(\d+)/.exec(HOST_VERSION) ?? [];
-    const before017 = major !== undefined && Number(major) === 0 && (Number(minor) < 1 || (Number(minor) === 1 && Number(patch) < 7));
-    check(`the host's plugin version gate is importable (host ${HOST_VERSION})`, before017,
-      importError ? String(importError.message ?? importError) : "no evaluatePluginCompatibility export");
-  } else {
+  check(`the host's plugin version gate is importable (host ${HOST_VERSION})`, typeof gate === "function",
+    importError ? String(importError.message ?? importError) : "no evaluatePluginCompatibility export");
+  if (typeof gate === "function") {
     for (const runtime of new Set([HOST_VERSION, ...SUPPORTED])) {
       const issue = gate(manifest, {}, runtime);
       check(`peerDependencies pass the host's version gate on dsh ${runtime}`, issue === undefined,
-        issue && JSON.stringify(issue.peers));
+        issue && JSON.stringify(issue.requirements ?? issue.peers));
     }
+    const letIn = DROPPED.filter((runtime) => gate(manifest, {}, runtime) === undefined);
+    check(`the host's version gate keeps 2.0.0 off the DSH versions it no longer supports (${DROPPED.join(", ")})`,
+      letIn.length === 0, letIn.join(", "));
+    check("…and off a DSH it was never tested on (0.4.0-rc.1)", gate(manifest, {}, "0.4.0-rc.1") !== undefined);
   }
 }
 
@@ -1187,10 +1274,11 @@ function check(name, ok, detail) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // A pending wait must not hold the suite open when a broken build ignores it.
   const within = (promise, ms) => Promise.race([promise, sleep(ms).then(() => "still waiting")]);
-  const fakeBridge = (pending, sent) => ({
+  // How the question went out decides the rest (audit B5): `delivery` is what sendTextTo resolves to.
+  const fakeBridge = (pending, sent, delivery = { ok: true }) => ({
     currentSender: "u1",
     deps: { pending, getAccount: () => ({ userId: "u1" }) },
-    sendTextTo: (_to, text) => { sent.push(text); return true; },
+    sendTextTo: (_to, text) => { sent.push(text); return delivery instanceof Promise ? delivery : Promise.resolve(delivery); },
   });
 
   {
@@ -1198,25 +1286,65 @@ function check(name, ok, detail) {
     const sent = [];
     const stop = new AbortController();
     const asked = WechatBridge.prototype.askWechat.call(fakeBridge(pending, sent), "去哪?", 3_000, stop.signal);
-    check("a question the bot asks is registered for the sender", pending.hasFor("u1") && sent.length === 1);
+    await sleep(0);
+    check("a question the bot asks is registered for the sender once it is delivered", pending.hasFor("u1") && sent.length === 1);
     stop.abort();
     // Abort listeners run before abort() returns, so this is synchronous.
     check("stopping the turn withdraws the question at once (the next message is a new turn)", !pending.hasFor("u1"));
     const first = await within(asked, 50);
-    check("stopping the turn resolves the question with null right away", first === null, String(first));
+    check("stopping the turn resolves the question as stopped right away", first?.status === "stopped", JSON.stringify(first));
   }
   {
     const pending = new PendingRegistry();
     const approval = { tag: "approval", sender: "u1", resolve: () => {} };
     pending.push(approval);
     const asked = WechatBridge.prototype.askWechat.call(fakeBridge(pending, []), "去哪?", 20);
-    check("an unanswered question times out with null", (await within(asked, 500)) === null);
+    check("an unanswered question times out", (await within(asked, 500))?.status === "timeout");
     check("a timed-out question withdraws only itself, not the sender's other pending items",
       pending.popFor("u1") === approval && !pending.hasFor("u1"));
   }
+  // B5: a question that never went out waits for nothing, and the next message is a message, not its answer.
+  {
+    const pending = new PendingRegistry();
+    const started = Date.now();
+    const asked = WechatBridge.prototype.askWechat.call(
+      fakeBridge(pending, [], { ok: false, kept: false, unsure: false, reason: "连不上微信的服务器" }), "要不要删掉?", 300_000);
+    const got = await within(asked, 200);
+    check("B5: an undelivered question returns at once, saying why, and registers nothing",
+      got?.status === "undelivered" && /连不上微信的服务器/.test(got.detail) && Date.now() - started < 200 && !pending.hasFor("u1"),
+      JSON.stringify(got));
+  }
+  {
+    // Until WeChat has the question nothing waits: what they write meanwhile goes to the bot as a message.
+    const pending = new PendingRegistry();
+    let deliver;
+    const delivery = new Promise((resolve) => { deliver = resolve; });
+    const asked = WechatBridge.prototype.askWechat.call(fakeBridge(pending, [], delivery), "去哪?", 3_000);
+    await sleep(0);
+    const meanwhile = pending.popFor("u1", Date.now());
+    deliver({ ok: true });
+    await sleep(0);
+    const deliveredAt = Date.now();
+    const before = pending.popFor("u1", deliveredAt - 10_000);
+    const answer = pending.popFor("u1", deliveredAt + 1);
+    answer?.resolve("海边");
+    const got = await within(asked, 100);
+    check("B5: a question waits only once delivered, and takes only what was written after it reached them",
+      meanwhile === undefined && before === undefined && answer !== undefined && got?.status === "answered" && got.reply === "海边",
+      JSON.stringify({ meanwhile: meanwhile !== undefined, before: before !== undefined, got }));
+  }
+  {
+    const { askedOnWechat } = await import(join(ROOT, "lib/tool.js"));
+    const lost = askedOnWechat({ status: "undelivered", detail: "连不上微信的服务器" });
+    check("B5: ask_user_question tells the bot an undelivered question was not seen and its next message is not the answer",
+      lost.ok === false && /没有发出去/.test(lost.message) && /他没看到/.test(lost.message) && /不是这个问题的回答/.test(lost.message)
+        && askedOnWechat({ status: "answered", reply: "好" }).answer === "好"
+        && /撤回/.test(askedOnWechat({ status: "stopped" }).message) && /超时/.test(askedOnWechat({ status: "timeout" }).message),
+      JSON.stringify(lost));
+  }
   const relayWith = (pending, sendText) => new ApprovalRelay({
     config: { approvalTimeoutMs: 0 },
-    getBridge: () => ({ isWechatSession: () => true, activeSender: "u1" }),
+    getBridge: () => ({ isWechatSession: () => true, activeSender: "u1", ownerId: () => "u1" }),
     pending,
     sendText,
   });
@@ -1257,7 +1385,7 @@ function check(name, ok, detail) {
       typing: { start() {}, stop() {} },
       deps: { getAccount: () => ({ userId: "owner" }) },
       ctx: { agents: { get: () => undefined } },
-      installSelection() {}, ensureTools() {},
+      installSelection() {}, ensureTools() {}, trackDesktop() {},
     };
     WechatBridge.prototype.onSessionEvent.call(fake, { id: "S" },
       { type: "user/message", seq: 1, data: { source: { kind: "schedule" } } });
@@ -1271,6 +1399,7 @@ function check(name, ok, detail) {
       deps: { getAccount: () => ({ userId: "owner" }) },
       sendText: async (_to, text) => { out.push(text); },
       typing: { noteDelivered() {} },
+      noteNetUp() {},
     };
     const dropped = WechatBridge.prototype.sendTextTo.call(fake, "u1", "第 11 条");
     const asked = WechatBridge.prototype.sendTextTo.call(fake, "u1", "要继续吗?", { uncapped: true });
@@ -1351,14 +1480,15 @@ function check(name, ok, detail) {
       net.setDefaultAutoSelectFamilyAttemptTimeout(was);
     }
 
-    const run = async (err, opts) => {
+    const run = async (err, opts, keeps = true) => {
       const kept = [];
       const fake = {
         turnMessageCount: 0, sendChain: Promise.resolve(), unansweredReminders: new Map(),
         deps: { getAccount: () => ({ userId: "owner" }) },
         sendText: async () => { if (err) throw err; },
         typing: { noteDelivered() {} },
-        keep: (_s, item) => kept.push(item),
+        keep: (_s, item) => { if (!keeps) return undefined; kept.push(item); return item; },
+        noteSendFailure() {}, noteNetUp() {},
       };
       return { d: await WechatBridge.prototype.sendTextTo.call(fake, "u1", "在吗", opts), kept };
     };
@@ -1369,13 +1499,21 @@ function check(name, ok, detail) {
     const down = await run(failed(connect("ECONNREFUSED")));
     const timedOut = await run(abort);
     const noToken = await run(new Error("sendMessageWeixin: contextToken missing — refusing to send to avoid silent-drop"));
-    check("issue #10: sendTextTo answers how the send went: delivered; kept for after their next message; not sent, and why; maybe sent",
+    const lost = await run(failed(connect("ECONNREFUSED")), undefined, false);
+    check("issue #10 + audit A6: sendTextTo answers how the send went: delivered; kept whatever stopped it, with why (window, no network, maybe sent, no token yet); a question is not kept",
       fine.d.ok === true
-        && closed.d.ok === false && closed.d.kept === true && closed.kept.length === 1
+        && closed.d.ok === false && closed.d.kept === true && closed.d.why === "window" && closed.kept.length === 1 && closed.kept[0].why === "window"
         && closedQuestion.d.kept === false && closedQuestion.kept.length === 0 && /ret=-2/.test(closedQuestion.d.reason)
-        && down.d.kept === false && down.d.unsure === false && /连不上微信的服务器（ECONNREFUSED）/.test(down.d.reason)
-        && timedOut.d.unsure === true && noToken.d.unsure === false && /还没收到过对方的消息/.test(noToken.d.reason),
+        && down.d.kept === true && down.d.why === "offline" && down.kept[0].why === "offline" && /连不上微信的服务器/.test(down.d.reason)
+        && timedOut.d.kept === true && timedOut.d.why === "unsure"
+        && noToken.d.kept === true && noToken.d.why === "token" && /还没收到过对方的消息/.test(noToken.d.reason),
       JSON.stringify([fine.d, closed.d, closedQuestion.d, down.d, timedOut.d, noToken.d]));
+    const tooLong = await run(new Error('sendMessage 400: {"errcode":40001}'));
+    check("a text WeChat refused as such (HTTP 400) is not kept (it would fail the same way every time) and says so",
+      tooLong.d.ok === false && tooLong.d.kept === false && tooLong.d.refused === true && tooLong.kept.length === 0
+        && /HTTP 400/.test(tooLong.d.reason), JSON.stringify(tooLong));
+    check("audit A6: a text the backlog could not keep is reported as not sent, never as kept",
+      lost.d.ok === false && lost.d.kept === false && lost.d.unsure === false && /连不上微信的服务器（ECONNREFUSED）/.test(lost.d.reason), JSON.stringify(lost.d));
 
     const tool = await import(join(ROOT, "lib/tool.js"));
     const tools = new Map();
@@ -1394,12 +1532,14 @@ function check(name, ok, detail) {
     setTimeout(() => stop.abort(), 30);
     const r5 = await say(new Promise(() => {}), { signal: stop.signal });
     const r6 = await say(false);
+    const r7 = await say(Promise.resolve({ ok: false, kept: false, unsure: false, refused: true, reason: "微信没有收下这一条（HTTP 400）" }));
     check("issue #10: send_wechat_text says 「已发送」 only once WeChat has it; otherwise why, and whether to send it again",
       r1.ok === true && r2.ok === false && /没有发出去，对方收不到这一条：连不上微信的服务器/.test(r2.message)
         && r3.ok === false && /不确定发出去没有/.test(r3.message) && /不要再发这一条/.test(r3.message)
         && r4.ok === false && r4.kept === true && /对方下次发消息后会自动补发/.test(r4.message)
-        && r5.ok === false && /可能已经发出/.test(r5.message) && r6.ok === false && /发满 10 条/.test(r6.message),
-      JSON.stringify([r1, r2, r3, r4, r5, r6]));
+        && r5.ok === false && /可能已经发出/.test(r5.message) && r6.ok === false && /发满 10 条/.test(r6.message)
+        && r7.ok === false && /HTTP 400/.test(r7.message) && /换个说法/.test(r7.message),
+      JSON.stringify([r1, r2, r3, r4, r5, r6, r7]));
   }
   check("the WeChat ask_user_question forwards the turn's abort signal",
     /askWechat\(q, undefined, exec\.signal\)/.test(toolSrc));
@@ -1761,7 +1901,7 @@ function check(name, ok, detail) {
 }
 
 // ----------------------------- 连着发的几条一起回复(机主选的混合方式,参照 Claude Code)
-// 2026-10-12:机主先发图再打字,bot 4 秒内就回了图(字一般 7 秒后才到),再单独回字。机主定的:图片马上处理、
+// 先发图再打字时,bot 4 秒内就回了图(字一般 7 秒后才到),再单独回字。所以定下:图片马上处理、
 // 不等;bot 还在第一次思考(没调工具、没发东西)时来了新消息,立刻打断重想(Claude Code 的 Ctrl+Enter);
 // 已经在干活就等这一步做完再读(Claude Code 的回车);要发回复时先读完新消息。
 {
@@ -1798,13 +1938,15 @@ function check(name, ok, detail) {
   check("all three reply tools read before replying",
     (toolSrc.match(/if \(await bridge\.holdReply\(sender, exec\?\.signal\)\) return \{ ok: false, held: true, message: bridge\.holdMessage \};/g) ?? []).length === 2
       && /if \(recipient && await bridge\.holdReply\(recipient, exec\.signal\)\) return \{ ok: false, message: bridge\.holdMessage \};/.test(toolSrc));
+  // Three: send_wechat_text once, send_wechat_file before and after finding the session's folder.
   check("…and send nothing once the turn has been stopped while they waited",
-    (toolSrc.match(/if \(exec\?\.signal\?\.aborted\) return \{ ok: false, message: "这一轮已经停止/g) ?? []).length === 2
+    (toolSrc.match(/if \(exec\?\.signal\?\.aborted\) return \{ ok: false, message: "这一轮已经停止/g) ?? []).length === 3
       && /if \(exec\.signal\?\.aborted\) return \{ ok: false, message: "这一轮已经停止，没有提问。" \};/.test(toolSrc));
   check("unread = waiting for the next step (a message queued for a later turn does not hold a reply)",
     /const waiting = new Set<string>\(\(inbox\?\.nextStep \?\? \[\]\)\.map\(\(m\) => m\.id\)\);/.test(bridgeSrc));
+  // A desktop message waiting in the queue (the desktop pet) keeps a turn of its own.
   check("queued messages from one sender go into one turn",
-    /while \(this\.queue\.length > 0 && this\.queue\[0\]\.sender === first\.sender\) batch\.push/.test(bridgeSrc));
+    /while \(this\.queue\.length > 0 && this\.queue\[0\]\.sender === first\.sender && !first\.desktop && !this\.queue\[0\]\.desktop\) batch\.push/.test(bridgeSrc));
   // The host behaviour this relies on, read from dsh-agent-loop / dsh-agent.
   const loopPath = join(NPX, "@deepseek-ai/dsh-agent-loop/lib/index.js");
   const loopSrc = existsSync(loopPath) ? readFileSync(loopPath, "utf-8") : "";
@@ -1842,7 +1984,8 @@ function check(name, ok, detail) {
     const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, ms);
     signal.addEventListener("abort", onAbort, { once: true });
   });
-  const textOf = (m) => m.content.filter((b) => b.type === "text").map((b) => b.text.replace(/^\[微信消息 [^\]]*\] /, "")).join(" ");
+  // The note a message from someone other than the owner carries (audit C5) is read by the model, not repeated.
+  const textOf = (m) => m.content.filter((b) => b.type === "text").map((b) => b.text.replace(/^\[微信消息 [^\]]*\] /, "").replace(/\n（这条来自白名单里的别人[^）]*）/, "")).join(" ");
 
   class HostLikeAgent {
     constructor(bridge, sessionId, { recordDelayMs = 5, thinkMs = 80, workMs = 0, sender = "u1", failAfterWork = false, textOnlyFirstStep = false } = {}) {
@@ -2295,19 +2438,19 @@ function check(name, ok, detail) {
   check("backlog: capped, dropping the oldest", store.peek("u3").length === bl.BACKLOG_LIMIT && store.peek("u3")[0].text === "5");
   rmSync(dir, { recursive: true, force: true });
   const bridgeSrc = readFileSync(join(ROOT, "src/bridge.ts"), "utf-8");
-  check("a reply WeChat refused is kept; a question or upload notice is not",
-    /if \(!opts\?\.transient && isSendWindowClosed\(err\)\) \{\s*this\.keep\(sender, \{ kind: "text", at: due, text \}\)/.test(bridgeSrc)
+  check("a reply that did not go out is kept whatever stopped it (audit A6); a question or upload notice is not, nor a text WeChat refused as such",
+    /const refused = refusedMessage\(err\);\s*if \(!opts\?\.transient && !refused\) \{\s*const why = keepWhy\(err\);\s*if \(this\.keep\(sender, \{ kind: "text", at: due, text, why \}, origin\) !== undefined\)/.test(bridgeSrc)
       && /this\.sendTextTo\(sender, question, \{ uncapped: true, transient: true \}\)/.test(bridgeSrc)
       && /bridge\.sendTextTo\(sender, label, \{ transient: true \}\)/.test(readFileSync(join(ROOT, "src/tool.ts"), "utf-8")));
-  check("the digest goes out only after they wrote again, and after the reply",
-    /if \(\(this\.lastInbound\.get\(to\) \?\? 0\) <= newest\) return;/.test(bridgeSrc)
+  check("what WeChat's window kept goes out only after they wrote again, and after the reply",
+    /return trigger === "reply" && Date\.parse\(item\.keptAt \?\? item\.at\) <= wrote;/.test(bridgeSrc)
       && /this\.typing\.stop\(\);\s*this\.idleCompact\.noteIdle\(\);\s*\/\/ Answered[^\n]*\n\s*this\.deliverBacklog\(first\.sender\);/.test(bridgeSrc));
   const toolSrc = readFileSync(join(ROOT, "src/tool.ts"), "utf-8");
-  check("send_wechat_file keeps a file WeChat refused and tells the model not to retry",
-    /if \(upload\.windowClosed\) \{[\s\S]{0,200}bridge\.keepFile\(sender, \{ path: resolved, caption, original \}\);[\s\S]{0,200}不用重试/.test(toolSrc));
+  check("send_wechat_file keeps a file that did not go out for a passing reason and tells the model not to retry",
+    /if \(!upload\.permanent\) \{[\s\S]{0,400}bridge\.keepFile\(sender, \{ path: resolved, caption, original \}, why\)[\s\S]{0,400}不用重试/.test(toolSrc));
   const notifySrc = readFileSync(join(ROOT, "src/owner-notify.ts"), "utf-8");
-  check("an MCP notification WeChat refused is kept as one sentence and reported as deferred",
-    /if \(!isSendWindowClosed\(err\) \|\| deps\.backlog === undefined\) throw err;/.test(notifySrc)
+  check("an MCP notification that did not go out is kept as one sentence and reported as deferred (any reason, audit A6)",
+    /if \(deps\.backlog === undefined\) throw err;\s*const why = keepWhy\(err\);/.test(notifySrc)
       && /kind: "notice"/.test(notifySrc) && /deferred: true/.test(notifySrc)
       && /await notifyOwner\(ctx, deps,/.test(readFileSync(join(ROOT, "src/mcp-route.ts"), "utf-8")));
 }
@@ -2407,9 +2550,9 @@ function check(name, ok, detail) {
     occurrenceAt("[SCHEDULE REMINDER]\nThis is a scheduled message from the user\noccurrence_at: 2026-10-06T17:30:00.000Z\nreminder_prompt_json: \"x\"") === "2026-10-06T17:30:00.000Z"
       && occurrenceAt("没有时间") === undefined && occurrenceAt("occurrence_at: 不是时间") === undefined);
   check("backlog: a refused reminder is stamped with that due time",
-    /this\.reminderDueAt = occurrenceAt\(messageText\(event\.data\)\) \?\? new Date\(\)\.toISOString\(\);/.test(bridgeSrc) && /const due = this\.reminderDueAt \?\? new Date\(\)\.toISOString\(\);/.test(bridgeSrc));
+    /this\.reminderDueAt = occurrenceAt\(messageText\(event\.data\)\) \?\? new Date\(\)\.toISOString\(\);/.test(bridgeSrc) && /const due = this\.reminderDueAt \?\? new Date\(this\.deps\.now\?\.\(\) \?\? Date\.now\(\)\)\.toISOString\(\);/.test(bridgeSrc));
   check("backlog: a message counts as received once it reaches the bot (not while an image still downloads)",
-    bridgeSrc.indexOf("this.lastInbound.set(sender, Date.now());") > bridgeSrc.indexOf("const task: QueuedMessage = { sender, text, message, parts };"));
+    bridgeSrc.indexOf("this.lastInbound.set(sender, this.now());") > bridgeSrc.indexOf("const task: QueuedMessage = { sender, text, message, parts };"));
   check("backlog: after a reminder or web turn, unread messages are answered first, then the backlog goes out",
     /if \(senders\.length > 0\) this\.afterOtherTurn\(senders\);/.test(bridgeSrc) && /this\.requeueUnread\(live\);\s*if \(this\.queue\.length > 0\) \{\s*this\.runWorker\(\);/.test(bridgeSrc));
   check("backlog: detached work never leaves a rejection unhandled (DSH exits on one)",
@@ -2513,6 +2656,18 @@ function check(name, ok, detail) {
     ok.ok && sentTexts.length === 1 && sentTexts[0].to === "owner@im.wechat", ok.summary);
   check("…and the bot's history gets a copy naming the sending conversation",
     appended.some((a) => a.id === "wechat-main" && /\[DSH 会话「插件发布」发给用户的\] 插件 2\.0 打包好了/.test(a.msg.content?.[0]?.text ?? "")));
+  // B7: WeChat shows Markdown as typed, so a notice loses its ** # and backticks (a masked address and a #3 stay).
+  await notify.execute({ text: "## 结果\n**插件** 打包好了，跑 `npm test` 通过。\n```\nok\n```\n邮箱 a***@x.example，第 #3 条" },
+    { agent: { session: { id: "s-run-1111" } } });
+  check("…a notice goes out without Markdown marks (WeChat would show them as symbols)",
+    sentTexts.at(-1)?.text === "结果\n插件 打包好了，跑 npm test 通过。\nok\n邮箱 a***@x.example，第 #3 条", JSON.stringify(sentTexts.at(-1)));
+  const withDetail = await on.notifyOwner(rootCtx, { config: { sessionId: "wechat-main" }, sendText: async (to, text) => { sentTexts.push({ to, text }); },
+    getAccount: () => ({ configured: true, userId: "owner@im.wechat" }) },
+    { text: "话已经送到。", source: "Claude", origin: "网站", detail: "急着打开就在终端跑 claude stop job1" });
+  check("…details for the bot (commands, error text) reach only the bot's copy, never the owner",
+    withDetail.ok && !/claude stop/.test(sentTexts.at(-1)?.text ?? "")
+      && appended.some((a) => a.id === "wechat-main" && /\[Claude 会话「网站」发给用户的\] 话已经送到。\n（细节，用户那条里没有：急着打开就在终端跑 claude stop job1）/.test(a.msg.content?.[0]?.text ?? "")),
+    JSON.stringify(sentTexts.at(-1)));
   refuse = true;
   const kept = await notify.execute({ text: "天气预报跑完了，明天晴。明细见网页。", summary: "天气预报:明天晴" },
     { agent: { session: { id: "s-old-2222" } } });
@@ -2525,7 +2680,9 @@ function check(name, ok, detail) {
   rmSync(dir, { recursive: true, force: true });
   const bridgeSrc = readFileSync(join(ROOT, "src/bridge.ts"), "utf-8");
   check("the WeChat conversation hides notify_wechat and gets the DSH session tools",
-    /const deny = \[[^\]]*NOTIFY_TOOL,/.test(bridgeSrc) && /registerDshSessionTools\(agentCtx, this\.ctx, this\.config\.sessionId\);/.test(bridgeSrc));
+    (await import(join(ROOT, "lib/tool-fence.js"))).WECHAT_HIDDEN_TOOLS.includes("notify_wechat")
+      && /fenceAgent\(agent, WECHAT_HIDDEN_TOOLS, "WeChat session", String\(this\.sessionId\)\)/.test(bridgeSrc)
+      && /registerDshSessionTools\(agentCtx, this\.ctx, this\.config\.sessionId, \(\) => this\.relayRefusal\(\)\);/.test(bridgeSrc));
   const indexSrc = readFileSync(join(ROOT, "src/index.ts"), "utf-8");
   check("notify_wechat is registered before the bridge exists (so the deny list knows the name)",
     indexSrc.indexOf("registerOwnerNotifyTool(ctx,") > 0
@@ -2615,7 +2772,7 @@ function check(name, ok, detail) {
     check("Claude Code tools: on by default, the card can flip it, and they register only when Claude Code is here",
       cfgMod.DEFAULT_CONFIG.claudePeer === true && cfgMod.normalizeConfig({ claudePeer: false }).claudePeer === false
         && typeof peer.claudeCodePresent === "function"
-        && /const claude = this\.config\.claudePeer !== false && claudeCodePresent\(\);\s*if \(claude\) registerClaudePeerTools\(/.test(bridgeSrc)
+        && /const claude = this\.config\.claudePeer !== false && claudeCodePresent\(\);[\s\S]{0,400}?if \(claude\) \{?\s*registerClaudePeerTools\(/.test(bridgeSrc)
         && /set\("claudePeer", next\)/.test(readFileSync(join(ROOT, "src/client.js"), "utf-8")));
     const home = mkdtempSync(join(tmpdir(), "clawbot-noclaude-"));
     const none = peer.claudeCodePresent(home, () => undefined);
@@ -2631,7 +2788,7 @@ function check(name, ok, detail) {
   check("calendar: the tool switches are hot (the card can only write volatile fields), and flipping one restarts the listener",
     cfgMod.HOT_FIELDS.has("macCalendar") && cfgMod.HOT_FIELDS.has("codexPeer") && cfgMod.HOT_FIELDS.has("macCalendarName")
       && cfgMod.HOT_FIELDS.has("claudePeer")
-      && /const toolSwitches = hot\.filter\(\s*\(key\) => key === "macCalendar" \|\| key === "codexPeer" \|\| key === "claudePeer",?\s*\);[\s\S]{0,400}await stopMonitor\([\s\S]{0,80}startMonitor\(\);/
+      && /const toolSwitches = hot\.filter\(\(key\) => key === "macCalendar" \|\| key === "codexPeer" \|\| key === "claudePeer"\);[\s\S]{0,1000}await stopMonitor\([^\n]*\{ keepLock: true \}\);\s*if \(!superseded\) startMonitor\(\);/
         .test(readFileSync(join(ROOT, "src/index.ts"), "utf-8")));
   {
     // The host's settings form refuses writes to non-volatile fields (silently,
@@ -2709,7 +2866,7 @@ function check(name, ok, detail) {
   let listed = await list();
   const handleOf = (summary, title) => new RegExp(`${title}[^\\n]*#(e[0-9a-f]{8,})`).exec(summary)?.[1];
   check("calendar: events from every calendar, by day, with notes and an 8-hex handle each",
-    listed.ok && /只是数据/.test(listed.summary) && /例会 · 会议室 A · 5 人 · 重复 \[工作\] #e[0-9a-f]{8}\b/.test(listed.summary)
+    listed.ok && /只是数据/.test(listed.summary) && /例会 · 会议室 A · 5 人（你组织） · 重复 \[工作\] #e[0-9a-f]{8}\b/.test(listed.summary)
       && /备注：带上周的图 链接 https:\/\/example\.com\/zoom/.test(listed.summary) && /全天 重阳节/.test(listed.summary)
       && /「规划」还没建/.test(listed.summary) && /节假日（只读）/.test(listed.summary), listed.summary);
   check("calendar: an all-day event across days shows its last day (EventKit ends at 23:59:59 of it)",
@@ -2784,7 +2941,18 @@ function check(name, ok, detail) {
   const other = await tools.get("calendar_change_event").execute({ event: sameName, action: "delete" });
   check("calendar: a different calendar that merely shares the name is not the bot's: it asks",
     questions.length === asked + 1 && /删掉你「规划」日历里的「同名日历里的事」/.test(questions.at(-1)), other.summary);
-  answer = { status: "answered", reply: "好" };
+  // 例会 has other people on it: only an approval word goes ahead (telling them cannot be taken back).
+  // A 好 deletes nothing, and the bot is told in so many words that it takes 「同意」.
+  for (const reply of ["好", "可以", "ok"]) {
+    answer = { status: "answered", reply };
+    before = calls.length;
+    const soft = await tools.get("calendar_change_event").execute({ event: handleOf(listed.summary, "例会"), action: "delete" });
+    check(`calendar: 「${reply}」 to a change other people are told about changes nothing, and the bot is told it takes 「同意」`,
+      !soft.ok && !calls.slice(before).some((c) => c.cmd === "delete") && /回「同意」就执行/.test(questions.at(-1))
+        && new RegExp(`机主回复「${reply}」，没有执行：会通知到别人的改动要回「同意」才算，「好」「可以」这类不算。他要是想做，再调一次这个工具`).test(soft.summary)
+        && !/按这句话再处理/.test(soft.summary), soft.summary);
+  }
+  answer = { status: "answered", reply: "同意" };
   await tools.get("calendar_change_event").execute({ event: handleOf(listed.summary, "例会"), action: "delete" });
   check("calendar: deleting one occurrence says only this one, and deletes it at its own occurrence",
     /（只这一次）/.test(questions.at(-1)) && /5 位参与者/.test(questions.at(-1))
@@ -2905,13 +3073,286 @@ function check(name, ok, detail) {
   const bridgeSrc = readFileSync(join(ROOT, "src/bridge.ts"), "utf-8");
   check("calendar: the tools exist only when switched on, on a Mac, and use the owner-only question",
     /this\.config\.macCalendar === true\s*&& process\.platform === "darwin"/.test(bridgeSrc)
-      && /askOwner: \(question, signal\) => this\.askOwner\(question, 600_000, signal\)/.test(bridgeSrc));
+      && /askOwner: \(question, signal, what\) => this\.askOwner\(question, 600_000, signal, what === undefined \? \{\} : \{ what \}\)/.test(bridgeSrc));
   check("calendar: every tool the bridge registers is taken back when it goes (so a switched-off tool really goes)",
     /this\.releaseTools\(\);\s*\/\/ Dispose the agent first/.test(bridgeSrc) && /const agentCtx = this\.trackingTools\(target\);/.test(bridgeSrc));
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8"));
   check("calendar: the Swift source ships in the npm package", pkg.files.includes("native")
     && existsSync(join(ROOT, "native/macos-calendar/main.swift")));
   rmSync(root, { recursive: true, force: true });
+
+  // ------------------------- 日历邀请:看参与者、照上次的人发邀请、发之前一定问机主
+  {
+    const icloud = { id: "c-ical", title: "Calendar", account: "iCloud", accountType: "caldav", writable: true };
+    const office = { id: "c-office", title: "Calendar", account: "Work Exchange", accountType: "exchange", writable: true };
+    const mine = { id: "c-mine", title: "规划", account: "iCloud", accountType: "caldav", writable: true };
+    const local = { id: "c-local", title: "本地", account: "", accountType: "local", writable: true };
+    const cals = [icloud, office, mine, local];
+    const ME = { name: "我", email: "me@icloud.example", isMe: true, status: "accepted", type: "person" };
+    const A = { name: "Alice", email: "alice@college.example", status: "accepted", type: "person" };
+    const B = { name: "Bob", email: "bob@mail.example", status: "pending", type: "person" };
+    const ROOM = { name: "Room 1", email: "room1@resource.example", status: "accepted", type: "room" };
+    const dinner = { id: "ev-dinner", calendarId: "c-office", calendar: "Calendar", account: "Work Exchange", title: "周四聚餐",
+      start: "2026-10-08T19:30:00-04:00", end: "2026-10-08T21:00:00-04:00", allDay: false, recurring: false,
+      attendees: 4, organizerIsMe: true, organizer: { ...ME }, people: [ME, A, B, ROOM], peopleTotal: 4 };
+    const copy = { id: "ev-copy", calendarId: "c-mine", calendar: "规划", account: "iCloud", title: "周四聚餐",
+      start: "2026-11-19T19:30:00-05:00", end: "2026-11-19T21:00:00-05:00", allDay: false, recurring: false, notes: "参考上次" };
+    const theirs = { id: "ev-theirs", calendarId: "c-ical", calendar: "Calendar", account: "iCloud", title: "别人的会",
+      start: "2026-11-18T10:00:00-05:00", end: "2026-11-18T11:00:00-05:00", allDay: false, recurring: false,
+      attendees: 2, organizerIsMe: false, organizer: { ...A }, people: [A, ME] };
+    const planned = { id: "ev-planned", calendarId: "c-mine", calendar: "规划", account: "iCloud", title: "周会",
+      start: "2026-11-17T15:00:00-05:00", end: "2026-11-17T16:00:00-05:00", allDay: false, recurring: false,
+      attendees: 2, organizerIsMe: true, organizer: { ...ME }, people: [ME, A] };
+    const noorg = { id: "ev-noorg", calendarId: "c-ical", calendar: "Calendar", account: "iCloud", title: "无主的会",
+      start: "2026-11-18T13:00:00-05:00", end: "2026-11-18T14:00:00-05:00", allDay: false, recurring: false,
+      attendees: 2, people: [A, B] };
+    const solo = { id: "ev-solo", calendarId: "c-ical", calendar: "Calendar", account: "iCloud", title: "自习",
+      start: "2026-11-21T10:00:00-05:00", end: "2026-11-21T12:00:00-05:00", allDay: false, recurring: false };
+    const all = [dinner, copy, theirs, planned, noorg, solo];
+    const invCalls = [];
+    let protocol = 4;
+    const stampP = (o) => (protocol >= 4 ? { ...o, protocol } : o);
+    const support = (c) => ({ ...c, canInvite: c.accountType !== "local",
+      ...(c.accountType === "local" ? { why: "local" } : { sender: c.id === "c-office" ? "me@office.example" : "me@icloud.example" }) });
+    const strip = (e, people) => (people ? e : Object.fromEntries(Object.entries(e).filter(([k]) => !["organizer", "people", "peopleTotal"].includes(k))));
+    const invRunner = async (req) => {
+      invCalls.push(req);
+      switch (req.cmd) {
+        case "calendars": return stampP({ ok: true, calendars: cals });
+        case "events": return stampP({ ok: true, events: all.map((e) => strip(e, req.people === true && protocol >= 4)), calendars: cals });
+        case "ensureCalendar": return stampP({ ok: true, calendar: mine, created: false });
+        case "eventDetail": {
+          if (protocol < 4) return { ok: false, code: "bad_request", error: "unknown command eventDetail" };
+          const e = all.find((x) => x.id === req.eventId);
+          return stampP({ ok: true, event: e, calendar: support(cals.find((c) => c.id === e.calendarId)) });
+        }
+        case "invite": {
+          if (protocol < 4) return { ok: false, code: "bad_request", error: "unknown command invite" };
+          const existing = req.eventId ? all.find((x) => x.id === req.eventId) : undefined;
+          if ((existing?.people ?? []).length > 0 && existing.organizer?.isMe !== true) return { ok: false, code: "not_organizer", error: "x" };
+          const c = cals.find((x) => x.id === (existing ? existing.calendarId : req.calendarId));
+          const current = (existing?.people ?? []).map((p) => p.email).sort();
+          const adding = req.people.filter((p) => !current.includes(p.email)).map((p) => p.email);
+          const event = existing ? { ...existing, ...(req.fields?.notes ? { notes: req.fields.notes } : {}) } : {
+            id: "ev-made", calendarId: c.id, calendar: c.title, account: c.account, title: req.fields.title,
+            start: "2026-11-19T19:30:00-05:00", end: "2026-11-19T21:00:00-05:00", allDay: false, recurring: false,
+            ...(req.fields.notes ? { notes: req.fields.notes } : {}) };
+          if (req.check) return stampP({ ok: true, calendar: support(c), current, adding, already: [], invalid: [], ended: false, max: 20, event });
+          return stampP({ ok: true, calendar: support(c), event: { ...event, attendees: adding.length + 1, organizerIsMe: true }, invited: adding, missing: [], overlaps: [] });
+        }
+        case "add": return stampP({ ok: true, event: { ...copy, id: "ev-added", title: req.title }, overlaps: [] });
+        case "update": case "delete": return stampP({ ok: true, event: all.find((e) => e.id === req.eventId) });
+        default: return { ok: false, code: "bad_request", error: `unknown command ${req.cmd}` };
+      }
+    };
+    const iRoot = join(tmpdir(), `clawbot-inv-${process.pid}`);
+    rmSync(iRoot, { recursive: true, force: true });
+    const iHelper = new cal.CalendarHelper(iRoot, join(ROOT, "native/macos-calendar/main.swift"), invRunner);
+    iHelper.rememberDedicated({ name: "规划", id: "c-mine", account: "iCloud" });
+    const iTools = new Map();
+    const iQuestions = [];
+    let iAnswer = { status: "answered", reply: "同意" };
+    // Asking switched off: invitations ask anyway.
+    const iConfig = { macCalendarName: "规划", macCalendarAsk: false, allowFrom: [] };
+    cal.registerCalendarTools({ tools: { register: (t) => iTools.set(t.name, t) } }, {
+      config: iConfig, getAccount: () => ({ configured: true, userId: "owner@im.wechat" }),
+      activeSender: () => "owner@im.wechat", askOwner: async (q) => { iQuestions.push(q); return iAnswer; }, helper: iHelper,
+    });
+    const ev = (args) => iTools.get("calendar_events").execute({ from: "2026-10-01", to: "2026-11-30", ...args });
+    const add = (args) => iTools.get("calendar_add_event").execute(args);
+    const change = (args) => iTools.get("calendar_change_event").execute(args);
+    const handle = (summary, title, label) => new RegExp(`${title}[^\\n]*\\[${label}\\] #(e[0-9a-f]{8,})`).exec(summary)?.[1];
+    const since = (n) => invCalls.slice(n).map((c) => `${c.cmd}${c.check ? "?" : ""}`).join();
+
+    const plain = await ev({});
+    let listed = await ev({ attendees: true });
+    check("invite: with attendees:true the listing names who is on an event — names, shortened addresses, reply status, a #p handle — never a full address",
+      /参与者：你（组织者）；Alice #p[0-9a-f]{8}（a\*\*\*@college\.example，已接受）；Bob #p[0-9a-f]{8}（b\*\*\*@mail\.example，未回复）；Room 1（r\*\*\*@resource\.example，会议室，已接受）/.test(listed.summary)
+        && !/alice@college|bob@mail|me@icloud/.test(listed.summary) && !/参与者/.test(plain.summary)
+        && invCalls.find((c) => c.cmd === "events" && c.people === true) !== undefined, listed.summary);
+    check("invite: two calendars with the same title are told apart by their account (and only those)",
+      /\[Calendar · Work Exchange\]/.test(listed.summary) && /\[Calendar · iCloud\]/.test(listed.summary) && /\[规划\]/.test(listed.summary), listed.summary);
+    check("invite: …and who organises shows in the count (nothing said when nobody is named organizer)",
+      /4 人（你组织）/.test(plain.summary) && /别人的会 · 2 人（别人邀请你）/.test(plain.summary) && /无主的会 · 2 人 \[/.test(plain.summary), plain.summary);
+    const byAddress = await ev({ attendees: true, query: "alice@college.example" });
+    check("invite: a query never confirms a full address (it matches names and shortened addresses only)", /，0 条/.test(byAddress.summary), byAddress.summary);
+    const byName = await ev({ attendees: true, query: "bob" });
+    check("invite: with attendees, a query also finds people by name", /，2 条/.test(byName.summary) && /周四聚餐/.test(byName.summary) && /无主的会/.test(byName.summary), byName.summary);
+
+    // 「和上次一样的人」: the earlier event's calendar (the same sender), everyone but the owner, asked first.
+    const dinnerTag = handle(listed.summary, "周四聚餐", "Calendar · Work Exchange");
+    let n = invCalls.length;
+    let q = iQuestions.length;
+    const made = await add({ title: "周四聚餐", start: "2026-11-19 19:30", end: "2026-11-19 21:00", location: "Garden Cafe", invite_from: `#${dinnerTag}` });
+    const commit = invCalls.at(-1);
+    check("invite: invite_from copies the people of the earlier event into its own calendar, asking the owner first (asking off notwithstanding)",
+      made.ok && since(n) === "eventDetail,invite?,invite" && iQuestions.length === q + 1 && commit.calendarId === "c-office" && commit.check === undefined
+        && JSON.stringify(commit.people.map((p) => p.email)) === JSON.stringify(["alice@college.example", "bob@mail.example"])
+        && commit.expectPeople === undefined && commit.fields.location === "Garden Cafe", `${since(n)} ${JSON.stringify(commit)}`);
+    const asked1 = iQuestions.at(-1);
+    check("invite: the question says what, where, from which address, and exactly who (calendar addresses shortened), and what was left out",
+      /要建这个日程并发邀请吗？/.test(asked1) && /「周四聚餐」11-19 周四 19:30–21:00/.test(asked1) && /地点：Garden Cafe/.test(asked1)
+        && /放在你的「Calendar」日历（Work Exchange），邀请从 me@office\.example 发出/.test(asked1)
+        && /邀请 2 位（10-08「周四聚餐」上的人）：\n· Alice（a\*\*\*@college\.example）\n· Bob（b\*\*\*@mail\.example）/.test(asked1)
+        && /没带上：Room 1（会议室）/.test(asked1) && /回「同意」就发出邀请，回别的就不动。$/.test(asked1) && !/me@icloud/.test(asked1), asked1);
+    check("invite: the reply names people, promises no more than handing it to the account, and holds no address",
+      /已建好：11-19 周四 19:30–21:00「周四聚餐」，在「Calendar」（Work Exchange）#e[0-9a-f]{8}/.test(made.summary)
+        && /邀请了 Alice、Bob，交给 Work Exchange 发出/.test(made.summary) && !/@/.test(made.summary), made.summary);
+
+    // Only an approval word sends (同意 and the like, not 好 / ok); anything else is passed on and nothing is saved.
+    // A 好-like reply is called what it is (not a yes here), anything else goes to the bot to act on.
+    for (const reply of ["嗯", "是", "对", "等一下", "好", "好的", "ok", "发吧"]) {
+      iAnswer = { status: "answered", reply };
+      n = invCalls.length;
+      const r = await add({ title: "周四聚餐", start: "2026-11-19 19:30", invite_from: `#${dinnerTag}` });
+      const soft = !["等一下", "发吧"].includes(reply);
+      check(`invite: 「${reply}」 does not send an invitation${soft ? ", and the bot is told it takes 「同意」" : ", and the words go to the bot"}`,
+        !r.ok && !invCalls.slice(n).some((c) => c.cmd === "invite" && !c.check)
+        && new RegExp(`机主回复「${reply}」`).test(r.summary) && /没有发邀请/.test(r.summary)
+        && (soft ? /没有执行：发邀请要回「同意」才算/.test(r.summary) && !/按这句话再处理/.test(r.summary) : /按这句话再处理/.test(r.summary)), r.summary);
+    }
+    iAnswer = { status: "timeout" };
+    n = invCalls.length;
+    const quiet = await add({ title: "周四聚餐", start: "2026-11-19 19:30", invite_from: `#${dinnerTag}` });
+    check("invite: silence sends nothing", !quiet.ok && /10 分钟没回复/.test(quiet.summary) && !invCalls.slice(n).some((c) => c.cmd === "invite" && !c.check));
+    iAnswer = { status: "answered", reply: "同意。" };
+    check("invite: isClearYes takes the approval words only (同意、允许、批准、确认、yes、allow、approve)",
+      ["同意", "同意。", "允许", "批准", "确认", "Yes", "allow", "approve!"].every((w) => cal.isClearYes(w))
+        && !["好", "好的。", "发吧", "OK", "嗯", "是的", "对", "好吧不行", "同意吗？不"].some((w) => cal.isClearYes(w)) && !cal.isClearYes(null));
+
+    // Typed addresses (already in the conversation) are shown in full; #p handles and names resolve to what was listed.
+    const bobTag = /Bob #(p[0-9a-f]{8,})/.exec(listed.summary)?.[1];
+    n = invCalls.length;
+    const typed = await add({ title: "下午茶", start: "2026-11-20 15:00", invite: `Carol <carol@x.example>, #${bobTag}, Alice` });
+    const asked2 = iQuestions.at(-1);
+    check("invite: without invite_from it goes into the bot's own calendar; typed addresses are shown in full, listed people shortened",
+      typed.ok && invCalls.at(-1).calendarId === "c-mine" && /放在你的「规划」日历（iCloud），邀请从 me@icloud\.example 发出/.test(asked2)
+        && /· Carol <carol@x\.example>/.test(asked2) && /· Bob（b\*\*\*@mail\.example）/.test(asked2) && /· Alice（a\*\*\*@college\.example）/.test(asked2)
+        && JSON.stringify(invCalls.at(-1).people.map((p) => p.email)) === JSON.stringify(["carol@x.example", "bob@mail.example", "alice@college.example"]), asked2);
+    const self = await add({ title: "自己", start: "2026-11-20 15:00", invite: "me@icloud.example" });
+    check("invite: the owner's own address is never invited", !self.ok && /没有要邀请的人/.test(self.summary), self.summary);
+    const stranger = await add({ title: "x", start: "2026-11-20 15:00", invite: "王五" });
+    check("invite: a bare name nobody was seen with is refused (no guessing from Contacts)", !stranger.ok && /不是邮箱地址，也不是查到过的参与者/.test(stranger.summary));
+    const unknownP = await add({ title: "x", start: "2026-11-20 15:00", invite: "#p00000000" });
+    check("invite: an unknown #p handle is refused", !unknownP.ok && /不认识 #p00000000/.test(unknownP.summary));
+    q = iQuestions.length;
+    const local1 = await add({ title: "x", start: "2026-11-20 15:00", invite: "carol@x.example", calendar: "本地" });
+    check("invite: a calendar that sends no invitations (On My Mac) is refused before asking", !local1.ok && /本机日历/.test(local1.summary) && iQuestions.length === q, local1.summary);
+
+    // An existing event: the people are added in one save with the other changes, the people seen are expected.
+    listed = await ev({ attendees: true });
+    n = invCalls.length;
+    const copyTag = handle(listed.summary, "周四聚餐", "规划");
+    const added = await change({ event: `#${copyTag}`, action: "update", notes: "19:30 集合", invite_from: `#${handle(listed.summary, "周四聚餐", "Calendar · Work Exchange")}` });
+    const asked3 = iQuestions.at(-1);
+    check("invite: people added to an existing event, with its other changes, in one question and one save",
+      added.ok && since(n) === "eventDetail,invite?,invite" && invCalls.at(-1).eventId === "ev-copy" && invCalls.at(-1).fields.notes === "19:30 集合"
+        && JSON.stringify(invCalls.at(-1).expectPeople) === "[]"
+        && /要给你「规划」日历（iCloud）里的「周四聚餐」（11-19 周四 19:30–21:00）加人并发邀请吗？/.test(asked3)
+        && /同时改成：备注换成「19:30 集合」/.test(asked3) && /备注（对方也看得到）：19:30 集合/.test(asked3), `${since(n)}\n${asked3}`);
+    q = iQuestions.length;
+    const notMine = await change({ event: `#${handle(listed.summary, "别人的会", "Calendar · iCloud")}`, action: "update", invite: "carol@x.example" });
+    check("invite: an event someone else organises gets no new people (refused before asking)",
+      !notMine.ok && /你不是组织者/.test(notMine.summary) && iQuestions.length === q, notMine.summary);
+    const both = await change({ event: `#${copyTag}`, action: "delete", invite: "carol@x.example" });
+    check("invite: delete and invite together are refused", !both.ok && /不能一起做/.test(both.summary));
+
+    // Nothing empty invites anyone: a model filling every parameter changes nothing.
+    n = invCalls.length;
+    q = iQuestions.length;
+    const filled = await add({ title: "读书", start: "2026-11-20 09:00", invite: "", invite_from: "none", calendar: "", alert: "" });
+    // (The host itself refuses a non-string here before the tool runs: the model gets an error, nobody an invitation.)
+    const filledArr = await add({ title: "读书", start: "2026-11-20 09:00", invite: "[]", invite_from: "无" });
+    check("invite: empty invite / invite_from (\"\", none, [], 无) invite nobody and ask nothing",
+      filled.ok && filledArr.ok && since(n) === "ensureCalendar,add,ensureCalendar,add" && iQuestions.length === q, since(n));
+    n = invCalls.length;
+    await ev({ attendees: false });
+    check("invite: attendees:false asks the helper for no people", invCalls.at(-1).cmd === "events" && invCalls.at(-1).people === undefined);
+    check("invite: givenList / parseInvitee",
+      cal.givenList("false") === undefined && cal.givenList("0") === undefined && cal.givenList("[ ]") === undefined && cal.givenList("undefined") === undefined
+        && cal.parseInvitee("a?b@x.test") === undefined && cal.parseInvitee("a%41@x.test") === undefined && cal.parseInvitee("a&b=c@x.test") === undefined
+        && cal.givenList("") === undefined && cal.givenList(" none ") === undefined && cal.givenList([]) === undefined && cal.givenList(0) === undefined
+        && cal.givenList(false) === undefined && cal.givenList(["#pabcdef12", "x@y.co"]) === "#pabcdef12,x@y.co"
+        && JSON.stringify(cal.parseInvitee("名字 <a@b.co>")) === '{"email":"a@b.co","name":"名字"}'
+        && JSON.stringify(cal.parseInvitee("a@b.co (Bob)")) === '{"email":"a@b.co","name":"Bob"}'
+        && cal.parseInvitee("a@b") === undefined && cal.parseInvitee("a@b.co, c@d.co") === undefined && cal.maskEmail("alice@x.org") === "a***@x.org");
+
+    // A handle as the listing shows it, with the name in front, is taken as the handle.
+    listed = await ev({ attendees: true });
+    const aliceTag = /Alice #(p[0-9a-f]{8,})/.exec(listed.summary)?.[1];
+    const copied = await add({ title: "下午茶", start: "2026-11-20 15:00", invite: `Alice #${aliceTag}（a***@college.example，已接受）` });
+    check("invite: 「Alice #p…（…）」 copied from the listing is taken as that handle",
+      copied.ok && JSON.stringify(invCalls.at(-1).people.map((p) => p.email)) === '["alice@college.example"]', copied.summary);
+    // The listing's label for a calendar names the calendar the event is already in: no move.
+    q = iQuestions.length;
+    const sameCal = await change({ event: `#${handle(listed.summary, "自习", "Calendar · iCloud")}`, action: "update", calendar: "Calendar · iCloud", invite: "carol@x.example" });
+    check("invite: naming the event's own calendar by its listing label is no move (people are added)",
+      sameCal.ok && iQuestions.length === q + 1 && invCalls.at(-1).cmd === "invite" && invCalls.at(-1).eventId === "ev-solo", sameCal.summary);
+    await change({ event: `#${handle(listed.summary, "自习", "Calendar · iCloud")}`, action: "update", calendar: "Calendar · iCloud", title: "自习室" });
+    check("invite: …and in a plain update it is not a move either", invCalls.at(-1).cmd === "update" && invCalls.at(-1).calendarId === undefined, JSON.stringify(invCalls.at(-1)));
+    const noOrg = await change({ event: `#${handle(listed.summary, "无主的会", "Calendar · iCloud")}`, action: "update", invite: "carol@x.example" });
+    check("invite: people on an event with no named organizer: no one is added (the owner is not known to organise it)",
+      !noOrg.ok && /你不是组织者/.test(noOrg.summary), noOrg.summary);
+
+    // An event other people are on asks before any change, in any calendar — the bot's own included — naming them.
+    listed = await ev({ attendees: true });
+    q = iQuestions.length;
+    iAnswer = { status: "answered", reply: "确认" };
+    await change({ event: `#${handle(listed.summary, "周会", "规划")}`, action: "update", start: "2026-11-17 16:00" });
+    check("invite: a change to an event with people in the bot's own calendar asks (asking off notwithstanding), naming them, saved only if they are still the ones on it",
+      iQuestions.length === q + 1 && /2 位参与者（除你以外：Alice）/.test(iQuestions.at(-1)) && invCalls.at(-1).cmd === "update"
+        && invCalls.at(-1).expectAttendeeCount === 2 && JSON.stringify(invCalls.at(-1).expectPeople) === '["alice@college.example","me@icloud.example"]',
+      `${iQuestions.at(-1)} ${JSON.stringify(invCalls.at(-1))}`);
+    iAnswer = { status: "answered", reply: "嗯" };
+    n = invCalls.length;
+    const soft = await change({ event: `#${handle(listed.summary, "周会", "规划")}`, action: "delete" });
+    check("invite: deleting an event other people are on takes an approval word, not a bare 嗯 (cancellations cannot be taken back)",
+      !soft.ok && !invCalls.slice(n).some((c) => c.cmd === "delete") && /机主回复「嗯」/.test(soft.summary), soft.summary);
+    iAnswer = { status: "answered", reply: "好" };
+    n = invCalls.length;
+    const okOthers = await change({ event: `#${handle(listed.summary, "周会", "规划")}`, action: "delete" });
+    check("invite: …nor 好 (the owner's choice), and the question says to answer 同意",
+      !okOthers.ok && !invCalls.slice(n).some((c) => c.cmd === "delete") && /回「同意」就执行，回别的就不动。$/.test(iQuestions.at(-1)), iQuestions.at(-1));
+    q = iQuestions.length;
+    await change({ event: `#${copyTag}`, action: "update", title: "聚餐" });
+    check("invite: …one with nobody on it is changed without a question, expecting nobody",
+      iQuestions.length === q && invCalls.at(-1).cmd === "update" && invCalls.at(-1).expectAttendeeCount === 0, JSON.stringify(invCalls.at(-1)));
+    check("invite: splitEntries keeps a listing line whole", JSON.stringify(cal.splitEntries("Alice #pab12cd34（a***@x.org，已接受）, b@y.co；C <c@z.co>"))
+      === '["Alice #pab12cd34（a***@x.org，已接受）","b@y.co","C <c@z.co>"]');
+
+    // An older helper (protocol 3): it says so, and points at 一键授权.
+    protocol = 3;
+    const oldList = await ev({ attendees: true });
+    check("invite: an older helper's listing says it cannot see people and points at 一键授权", /看不到参与者名单/.test(oldList.summary) && /一键授权/.test(oldList.summary), oldList.summary);
+    const oldInvite = await add({ title: "x", start: "2026-11-20 15:00", invite_from: `#${dinnerTag}` });
+    check("invite: …and inviting through it is refused the same way (an older build never invites silently)",
+      !oldInvite.ok && /小程序还是旧版/.test(oldInvite.summary), oldInvite.summary);
+    protocol = 4;
+    check("invite: the add tool no longer says it cannot invite, and tells the model it asks by itself and to keep notes clean",
+      !/cannot invite/.test(iTools.get("calendar_add_event").description)
+        && /ALWAYS asks the owner on WeChat first/.test(iTools.get("calendar_add_event").description)
+        && /keep private notes out/.test(iTools.get("calendar_add_event").description));
+    rmSync(iRoot, { recursive: true, force: true });
+  }
+
+  // A message written before the question reached the owner does not answer it (a few seconds of clock slack).
+  {
+    const { PendingRegistry, NOT_BEFORE_SLACK_MS } = await import(join(ROOT, "lib/pending.js"));
+    const reg = new PendingRegistry();
+    let got = "unanswered";
+    reg.push({ tag: "question", sender: "owner", notBefore: 100_000, resolve: (r) => { got = r; } });
+    const early = reg.popFor("owner", 100_000 - NOT_BEFORE_SLACK_MS - 1);
+    const late = reg.popFor("owner", 100_000 - 1_000);
+    check("pending: a reply written before the question was delivered is not its answer; one within the clock slack or later is",
+      early === undefined && late !== undefined && late.notBefore === 100_000);
+    reg.push({ tag: "question", sender: "owner", resolve: () => {} });
+    check("pending: …and entries without a time (approvals, questions) are answered as before", reg.popFor("owner", 1) !== undefined);
+    const bridgeSrc2 = readFileSync(join(ROOT, "src/bridge.ts"), "utf-8");
+    const inboundSrc = readFileSync(join(ROOT, "src/inbound.ts"), "utf-8");
+    check("pending: askOwner stamps the delivery time, and inbound passes the message's own time",
+      /notBefore: Date\.now\(\),/.test(bridgeSrc2) && /const writtenAt = typeof msg\.create_time_ms === "number" \? msg\.create_time_ms : undefined;/.test(inboundSrc)
+        && /this\.pending\.popFor\(sender, writtenAt\)/.test(inboundSrc) && /this\.pending\.waitsFor\(sender, writtenAt\)/.test(inboundSrc));
+  }
 
   // The owner-only question on a real bridge: to the owner, after delivery, and never a stale yes.
   {
@@ -3469,6 +3910,10 @@ function check(name, ok, detail) {
       old.outdated === true && old.protocol === 2, JSON.stringify(old));
     st = { authorization: "fullAccess", reminders: "fullAccess", protocol: 3, alarms: "supported" };
     h.invalidateStatus();
+    const three = await h.status();
+    check("status: …and one from before invitations (protocol 3) is outdated too", three.outdated === true, JSON.stringify(three));
+    st = { authorization: "fullAccess", reminders: "fullAccess", protocol: 4, alarms: "supported" };
+    h.invalidateStatus();
     const cur = await h.status();
     check("status: …a current one is not, and says whether alarms work on this macOS", cur.outdated === false && cur.alarms === "supported", JSON.stringify(cur));
     rmSync(pRoot, { recursive: true, force: true });
@@ -3502,7 +3947,7 @@ function check(name, ok, detail) {
   {
     // Every change to main.swift or the Info.plist template bumps helperProtocol: an installed helper is
     // replaced only when its protocol is behind (the card asks, and 一键授权 rebuilds, only then).
-    const PIN = { protocol: 3, sha256: "5c6fd829b3c67c290378b30886de1e24d9bbda7bfb58025bc98046d2b6aaede6" };
+    const PIN = { protocol: 4, sha256: "d60cf7b4889c5ad8a1592b88cb7bd2bd67b2286e105f97f7053a319a18d104fa" };
     const sha = createHash("sha256").update(readFileSync(join(ROOT, "native/macos-calendar/main.swift")))
       .update(calA.infoPlist("0".repeat(32))).digest("hex");
     check("helper: main.swift and the Info.plist template are the ones pinned to this protocol (changed either? bump helperProtocol and HELPER_PROTOCOL, then this pin)",
@@ -3577,8 +4022,14 @@ function check(name, ok, detail) {
       const iifeBody = src.slice(iifeStart + "void (async () => {".length, iifeEnd);
       const harness = new Function("deps", `
         let { ctx, config, sendText, codexPeer, pending, backlog, calendarHelper, alarms, uploadFileTo, fs,
-              pickAccount, WechatBridge, InboundRouter, runMonitor, logger, carryOverLegacyReminders, prewarmSpeechHelper, logVoiceSetup } = deps;
+              pickAccount, WechatBridge, InboundRouter, runMonitor, logger, carryOverLegacyReminders, prewarmSpeechHelper, logVoiceSetup,
+              MonitorLock, path, resolveStateDir } = deps;
         let bridge = null, router = null, monitorTask = null, currentAccount = null, warmSession, abort = new AbortController();
+        // Declared above the replayed slice in lib/index.js: the cross-process lock and the MCP address.
+        const monitorLock = new MonitorLock(path.join(resolveStateDir(), "monitor.lock"), "dsh web");
+        let lockRetry, lockBeat, lockBlockedBy;
+        const publishAddress = () => {};
+        const removeMcpAddress = () => {};
         ${monitorCode}
         const restart = (hot) => {
           const toolSwitches = hot.filter((key) => key === "macCalendar" || key === "codexPeer");
@@ -3587,6 +4038,10 @@ function check(name, ok, detail) {
         };
         return { startMonitor, stopMonitor, restart, state: () => ({ bridge, router, monitorTask }) };
       `);
+      // The listener takes the cross-process lock (monitor-lock.ts) in a folder of its own here.
+      const lockModule = await import(join(ROOT, "lib/monitor-lock.js"));
+      const pathModule = (await import("node:path")).default;
+      const lockDir = join(tmpdir(), `clawbot-restart-lock-${process.pid}`);
       for (const [slow, gap] of [[300, 100], [60, 10], [0, 0]]) {
         const bridges = [];
         class FakeBridge {
@@ -3606,6 +4061,7 @@ function check(name, ok, detail) {
           uploadFileTo: async () => ({}), fs: {}, pickAccount: () => ({ accountId: "acct", configured: true, userId: "owner" }),
           WechatBridge: FakeBridge, InboundRouter: class { handle() {} }, runMonitor,
           logger: { info() {}, warn() {}, error() {} }, carryOverLegacyReminders() {}, prewarmSpeechHelper() {}, logVoiceSetup: async () => {},
+          MonitorLock: lockModule.MonitorLock, path: pathModule, resolveStateDir: () => lockDir,
         });
         hh.startMonitor();
         config.macCalendar = false;
@@ -3638,10 +4094,46 @@ function check(name, ok, detail) {
           WechatBridge: WaitingBridge, InboundRouter: class { handle() {} },
           runMonitor: ({ signal }) => (async () => { while (!signal.aborted) await sleep(5); })(),
           logger: { info() {}, warn() {}, error() {} }, carryOverLegacyReminders() {}, prewarmSpeechHelper() {}, logVoiceSetup: async () => {},
+          MonitorLock: lockModule.MonitorLock, path: pathModule, resolveStateDir: () => lockDir,
         });
         hh.startMonitor();
         const ended = await Promise.race([hh.stopMonitor("switch").then(() => true), sleep(2000).then(() => false)]);
         check("restart: a stop whose turn waits on a WeChat answer still ends (the answer is aborted first)", ended && hh.state().bridge === null);
+      }
+      check("restart: a stopped listener gives the cross-process lock back", !existsSync(join(lockDir, "monitor.lock")));
+      rmSync(lockDir, { recursive: true, force: true });
+      // A switch flipped restarts the listener in place: the cross-process lock stays this DSH's throughout
+      // (given back in between, another DSH on this computer waiting for the bot could take it over).
+      {
+        let releases = 0;
+        class SpyLock extends lockModule.MonitorLock {
+          release() { releases += 1; return super.release(); }
+        }
+        const spyDir = join(tmpdir(), `clawbot-restart-spylock-${process.pid}`);
+        const spyFile = join(spyDir, "monitor.lock");
+        let account = { accountId: "acct", configured: true, userId: "owner" };
+        const hh = harness({
+          ctx: { inject() {} }, config: { macCalendar: true }, sendText: async () => {}, codexPeer: { close() {} },
+          pending: { abortAll() {}, close() {}, reopen() {} }, backlog: {}, calendarHelper: { prepare: async () => {} }, alarms: {},
+          uploadFileTo: async () => ({}), fs: {}, pickAccount: () => account,
+          WechatBridge: class { async dispose() { await sleep(20); } ensureAgent() { return new Promise(() => {}); } }, InboundRouter: class { handle() {} },
+          runMonitor: ({ signal }) => (async () => { while (!signal.aborted) await sleep(5); })(),
+          logger: { info() {}, warn() {}, error() {} }, carryOverLegacyReminders() {}, prewarmSpeechHelper() {}, logVoiceSetup: async () => {},
+          MonitorLock: SpyLock, path: pathModule, resolveStateDir: () => spyDir,
+        });
+        hh.startMonitor();
+        let missing = false;
+        const watch = setInterval(() => { if (!existsSync(spyFile)) missing = true; }, 1);
+        await hh.restart(["macCalendar"]);
+        clearInterval(watch);
+        const kept = releases === 0 && !missing && existsSync(spyFile) && hh.state().monitorTask !== null;
+        // A restart that cannot start again (the account went away meanwhile) gives it back.
+        account = null;
+        await hh.restart(["macCalendar"]);
+        const givenBack = releases === 1 && !existsSync(spyFile) && hh.state().monitorTask === null;
+        check("restart: a switch flipped restarts the listener with the cross-process lock kept throughout; a restart that cannot start again gives it back",
+          kept && givenBack, JSON.stringify({ releases, missing, kept, givenBack }));
+        rmSync(spyDir, { recursive: true, force: true });
       }
     }
   }
@@ -3898,8 +4390,11 @@ function check(name, ok, detail) {
       const hint = (over) => card.assistantHint({ ...base, ...over }, "规划", true);
       check("card words: an outdated helper asks for 一键授权 at the Mac, and warns the calendar pauses until Allow is clicked",
         /小程序要更新才能用闹钟：到 Mac 前点「一键授权」/.test(hint({ protocol: 1, reminders: "outdated", outdated: true, stale: true }))
-        && /小程序有更新：到 Mac 前点「一键授权」/.test(hint({ protocol: 2, outdated: true, stale: true }))
-        && /日历会停到点了「允许」为止/.test(hint({ protocol: 2, outdated: true, stale: true })));
+        && /小程序要更新才能看参与者、发日历邀请：到 Mac 前点「一键授权」/.test(hint({ protocol: 3, outdated: true, stale: true }))
+        && /小程序有更新：到 Mac 前点「一键授权」/.test(hint({ protocol: 4, outdated: true, stale: true }))
+        && /日历会停到点了「允许」为止/.test(hint({ protocol: 3, outdated: true, stale: true })));
+      check("card words: a helper from before invitations (protocol 3) still offers the test alarm (alarms work; only the update line is added)",
+        /点「测试闹钟」试响一次/.test(hint({ protocol: 3, outdated: true, stale: true })) && !/点「测试闹钟」/.test(hint({ protocol: 2, outdated: true, stale: true })));
       check("card words: a newer source with the same protocol asks for nothing (no rebuild that would void two permissions)",
         !/一键授权/.test(hint({ stale: true, outdated: false })) && /点「测试闹钟」试响一次/.test(hint({ stale: true, outdated: false })));
       check("card words: a refusal points at System Settings, not at 一键授权 (it cannot undo one)",
@@ -3956,6 +4451,33 @@ function check(name, ok, detail) {
     check("version: MCP serverInfo, Codex clientInfo and the INSTALL manual (适用版本, the pin) all say package.json's version",
       said.every((v) => v === pkgI.version) && install.includes(`wechat-clawbot **${pkgI.version}**`) && install.includes(`\`wechat-clawbot@${pkgI.version}\``),
       JSON.stringify({ package: pkgI.version, said }));
+  }
+  // The plugin page's text in other languages (DSH 0.2.2+): locale/<language>.json, found through en.json and the
+  // package's exports; only meta.title / description / detail, each a non-empty string (an empty one voids them all).
+  {
+    const read = (lang) => { try { return JSON.parse(readFileSync(join(ROOT, "locale", `${lang}.json`), "utf-8")); } catch { return undefined; } };
+    const en = read("en");
+    const zh = read("zh");
+    const tidy = (doc) => doc !== undefined && Object.keys(doc).join() === "meta"
+      && Object.entries(doc.meta).every(([k, v]) => ["title", "description", "detail"].includes(k) && typeof v === "string" && v.trim() !== "");
+    check("locale: en.json (how DSH finds the folder) and zh.json hold only meta.title / description / detail, none empty",
+      tidy(en) && tidy(zh), JSON.stringify({ en, zh }).slice(0, 300));
+    check("locale: the folder ships and DSH can read it through the exports",
+      pkgI.files.includes("locale") && pkgI.exports?.["./locale/*.json"] === "./locale/*.json");
+    const detail = zh?.meta?.detail;
+    check("locale: the Chinese plugin page shows README.zh.md, a file that ships",
+      detail === "README.zh.md" && pkgI.files.includes(detail) && existsSync(join(ROOT, detail)), String(detail));
+    let pick;
+    try { pick = await import(join(NPX, "@deepseek-ai/dsh-plugin-detail/lib/index.js")); } catch { pick = undefined; }
+    if (typeof pick?.readPackageDocument === "function") {
+      const files = pick.localFiles(ROOT, pkgI.version);
+      const doc = async (lang) => (await pick.readPackageDocument(files, "", pick.languageChain(lang), 1 << 20, new AbortController().signal))?.path;
+      const got = { zh: await doc("zh-CN"), en: await doc("en"), ja: await doc("ja") };
+      check(`locale: the host's own detail picker (DSH ${HOST_VERSION}) shows README.zh.md in Chinese and README.md otherwise`,
+        got.zh === "README.zh.md" && got.en === "README.md" && got.ja === "README.md", JSON.stringify(got));
+    } else {
+      check(`locale: DSH ${HOST_VERSION} has the plugin detail page (dsh-plugin-detail) to check against`, false, "not in this host bucket");
+    }
   }
   // tsc writes lib/<name>.d.ts next to each module; the manifest pointed into a lib/types/ that was never built.
   const typeFiles = [pkgI.types, pkgI.exports?.["."]?.types, pkgI.exports?.["./cli"]?.types];
@@ -4551,16 +5073,27 @@ function check(name, ok, detail) {
     t1 === "提醒：给植物浇水\n（模型服务器太忙，没能照常回复，这是提醒原文。）", t1);
   const t2 = bl.reminderFallbackText(["任务：排明天的闹钟"], { kind: "error", error: { code: "TIMEOUT" } });
   const t3 = bl.reminderFallbackText(["任务：排明天的闹钟"], undefined, true);
-  check("提醒兜底:「任务」说没做成(已经动手了就说没做完),要补做时说一声",
-    t2 === "定时任务没做成：排明天的闹钟\n（模型响应超时。要补做的话跟我说一声。）"
-      && t3 === "定时任务没做完：排明天的闹钟\n（模型暂时出错。要补做的话跟我说一声。）", `${t2} | ${t3}`);
+  check("提醒兜底:「任务」只说一句没做成(动过手的说没做完),要现在补做就回「补做」(audit A4)",
+    t2 === "定时任务「排明天的闹钟」没做成：模型响应超时。要现在补做就回我「补做」。"
+      && t3 === "定时任务「排明天的闹钟」没做完：模型暂时出错。要现在补做就回我「补做」。", `${t2} | ${t3}`);
   const t4 = bl.reminderFallbackText(["喝水", "任务:看课表"], busy);
-  check("提醒兜底:提醒和任务一起时各写一行",
-    t4 === "提醒：喝水\n定时任务没做成：看课表\n（模型服务器太忙：提醒是原文；任务要补做的话跟我说一声。）", t4);
+  check("提醒兜底:提醒和任务一起时,提醒是原文,任务一句",
+    t4 === "提醒：喝水\n（模型服务器太忙，没能照常回复，这是提醒原文。）\n定时任务「看课表」没做成：模型服务器太忙。要现在补做就回我「补做」。", t4);
   check("提醒兜底:认得出提醒内容;格式变了也不丢(去掉机器行、留下其余)",
     JSON.stringify(bl.scheduledReminders(single("提醒：交报告"))) === JSON.stringify(["提醒：交报告"])
       && JSON.stringify(bl.scheduledReminders("[SCHEDULE REMINDER]\nThis is a scheduled message from the user\noccurrence_at: 2026-11-05T22:00:00.000Z\n新格式：交报告")) === JSON.stringify(["新格式：交报告"])
       && bl.scheduledReminders("[SCHEDULE REMINDER]\noccurrence_at: 2026-11-05T22:00:00.000Z").length === 0);
+  const renamedBatch = ["[SCHEDULE REMINDER BATCH]", "This is a scheduled message from the user",
+    `reminders_json: ${JSON.stringify([{ schedule_id: "s1", occurrence_at: "2026-11-05T22:00:00.000Z", prompt_text: "提醒：交表" }])}`].join("\n");
+  const brokenBatch = ["[SCHEDULE REMINDER BATCH]", "This is a scheduled message from the user", "reminders_json: [{oops"].join("\n");
+  const renamedOne = ["[SCHEDULE REMINDER]", "This is a scheduled message from the user", 'schedule_id_json: "s1"',
+    "occurrence_at: 2026-11-05T22:00:00.000Z", 'prompt_json: "提醒：交表"'].join("\n");
+  check("提醒兜底:宿主改了字段名也认得出提醒内容,任何时候都不把机器用的标题行当内容(audit A4 / MSG-10)",
+    JSON.stringify(bl.scheduledReminders(renamedBatch)) === JSON.stringify(["提醒：交表"])
+      && JSON.stringify(bl.scheduledReminders(renamedOne)) === JSON.stringify(["提醒：交表"])
+      && bl.scheduledReminders(brokenBatch).every((p) => !/SCHEDULE REMINDER|reminders_json|scheduled message/.test(p))
+      && bl.scheduledItems(renamedBatch)[0].scheduleId === "s1" && bl.scheduledItems(renamedOne)[0].scheduleId === "s1",
+    JSON.stringify([bl.scheduledReminders(renamedBatch), bl.scheduledReminders(renamedOne), bl.scheduledReminders(brokenBatch)]));
 
   // A real bridge, fed the session events the host emits for a reminder's turn. The fake agent refuses an
   // inject while an event is being published, as the host's session does (an append cannot reenter one).
@@ -4613,7 +5146,7 @@ function check(name, ok, detail) {
   const failed = await run({});
   check("提醒兜底:提醒那一轮出错、bot 什么都没发 → 原文发给机主,发完再告诉 bot(写在 turn/end 事件之外,宿主才收)",
     failed.sent.length === 1 && failed.sent[0].to === owner && failed.sent[0].text.startsWith("提醒：给植物浇水\n（模型服务器太忙")
-      && failed.injected.length === 1 && /\[提醒兜底\][^"]*已经把下面这段直接发给了对方[^"]*不用再发一遍/.test(failed.injected[0]),
+      && failed.injected.length === 1 && /\[提醒兜底\][^"]*已经把提醒原文直接发给了对方[^"]*不用再发一遍/.test(failed.injected[0]),
     JSON.stringify(failed));
   const answered = await run({ botSends: true });
   check("提醒兜底:bot 已经发过东西再出错 → 不再补发",
@@ -4638,8 +5171,9 @@ function check(name, ok, detail) {
   const other = await run({ written: false, claimed: true, claimAgent: "session-other" });
   check("提醒兜底:别的会话取出的提醒不算小bot的", other.sent.length === 0, JSON.stringify(other));
   const task = await run({ prompt: "任务：排明天的闹钟", tools: 2 });
-  check("提醒兜底:动过手的「任务」出错 → 告诉机主没做完",
-    task.sent.length === 1 && task.sent[0].text.startsWith("定时任务没做完：排明天的闹钟"), JSON.stringify(task.sent));
+  check("提醒兜底:动过手的「任务」出错 → 一句话告诉机主没做完(不自动重跑),给 bot 的说明不带任务原文",
+    task.sent.length === 1 && /的定时任务「排明天的闹钟」没做完：模型服务器太忙。要现在补做就回我「补做」。$/.test(task.sent[0].text)
+      && /做到一半断了/.test(task.injected[0] ?? ""), JSON.stringify(task));
   const closed = await run({ failSend: "sendMessage ret=-2 errmsg=prepare failed" });
   check("提醒兜底:微信这会儿不让 bot 先说话 → 原文存进待补发,标提醒原定的时间,并告诉 bot 存着",
     closed.sent.length === 0 && closed.kept.length === 1 && closed.kept[0].kind === "text"
@@ -4774,8 +5308,367 @@ function check(name, ok, detail) {
   const src = readFileSync(join(ROOT, "src/bridge.ts"), "utf-8");
   check("0.2.2 模型选择:建好或恢复微信会话后也记一次",
     /this\.recordSelection\("建好或恢复了微信会话", this\.handle\.agent\);/.test(src));
+  const { WECHAT_HIDDEN_TOOLS: hiddenFromBot } = await import(join(ROOT, "lib/tool-fence.js"));
   check("0.2.2:新的 plugin_manager(能装、停、删插件)不给微信会话用",
-    /const deny = \[[\s\S]*?"plugin_manager",[\s\S]*?\];/.test(src));
+    hiddenFromBot.includes("plugin_manager"));
+  check("0.3:自动电脑操作的 cua_run_code / cua 先不给微信会话用(合盖锁屏时用不了,「允许操作这个应用吗」只在网页上问、不限时)",
+    hiddenFromBot.includes("cua_run_code") && hiddenFromBot.includes("cua"));
+  check("2.0.0(C4):present、create_goal / update_goal / get_goal、restart_harness 也不给微信会话用;生成图片、视频和 x_search 照旧",
+    ["present", "create_goal", "update_goal", "get_goal", "restart_harness"].every((n) => hiddenFromBot.includes(n))
+      && !["image_generate", "video_generate", "x_search", "subagent", "ask_user_question"].some((n) => hiddenFromBot.includes(n)));
+}
+
+// ------------------------- 左边栏里的「微信 Bot」一行:点一下打开微信会话
+// 宿主的规矩:这一行(`sidebar.panellist`,按 id)和它的页面(`main`,按 key)要成对,
+// 只有行没有页面时 `layout.selectPanel` 会抛;网页端的插件没有隔离,注册时抛一次整页都起不来。
+// 所以拿真的 lib/client.js 跑一遍:假的模块加载器、假的插槽和服务,不碰网络。
+{
+  const vm = await import("node:vm");
+  const source = readFileSync(join(ROOT, "lib/client.js"), "utf-8");
+  let bundle;
+  vm.runInNewContext(source, {
+    window: { __ModuleLoader__: { load: (m) => { bundle = m; } } },
+    console: { warn: () => {}, log: () => {}, error: () => {} },
+    setTimeout, clearTimeout,
+  });
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: (v) => [v, () => {}], useEffect: () => {}, useRef: (v) => ({ current: v }),
+    useMemo: (f) => f(), useCallback: (f) => f,
+  };
+  const store = { createSnapshotStore: (v) => ({ getSnapshot: () => v, set: (n) => { v = n; }, subscribe: () => () => {} }) };
+  const mod = bundle.factory((id) => {
+    if (id === "react") return react;
+    if (id === "@deepseek-ai/dsh-client-store") return store;
+    throw new Error(`no module ${id}`);
+  });
+
+  /** A host as the bundle sees it: slots that exist only once declared, a config form, services by name. */
+  const host = ({ formValue = {}, services = {}, refuse = [] } = {}) => {
+    const declared = new Set();
+    const waiting = [];
+    const entries = [];
+    const slots = {
+      inject(key, callback) {
+        let dispose;
+        const run = () => { dispose = callback(); };
+        if (declared.has(key)) run(); else waiting.push({ key, run });
+        return () => { if (typeof dispose === "function") dispose(); };
+      },
+      register(options, component) {
+        if (refuse.includes(options.name)) throw new Error(`host refuses ${options.name}`);
+        if (options.name === "main" && options.key === undefined) throw new Error("main is keyed");
+        const entry = { options, component };
+        entries.push(entry);
+        return () => { const at = entries.indexOf(entry); if (at >= 0) entries.splice(at, 1); };
+      },
+    };
+    const disposers = [];
+    const ctx = {
+      slots,
+      configForms: {
+        get: () => ({ getSnapshot: () => ({ status: "ready", writable: true, value: formValue, user: {} }), subscribe: () => () => {}, set: () => {}, unset: () => {} }),
+        whileServed: (_ids, callback) => { const dispose = callback(); disposers.push(dispose); return dispose; },
+      },
+      effect: (run) => run(),
+      get: (name) => services[name],
+    };
+    return {
+      ctx, entries,
+      declare: (key) => { declared.add(key); for (const w of waiting.filter((x) => x.key === key)) w.run(); },
+      of: (name) => entries.filter((e) => e.options.name === name),
+      unserve: () => { for (const d of disposers) d(); },
+    };
+  };
+  const sessionsOf = (snapshot) => ({ list: { getSnapshot: () => snapshot } });
+
+  const bare = host();
+  let threw = false;
+  try { mod.apply(bare.ctx); } catch { threw = true; }
+  check("sidebar row: a host without these slots loads the bundle and gets no row",
+    !threw && bare.of("sidebar.panellist").length === 0 && bare.of("main").length === 0);
+  bare.declare("sidebar.panellist");
+  check("sidebar row: it waits for its page (a row without a page makes the host throw on click)",
+    bare.of("sidebar.panellist").length === 0);
+  bare.declare("main");
+  const row = bare.of("sidebar.panellist")[0];
+  const page = bare.of("main")[0];
+  check("sidebar row: the row and its page are registered as a pair",
+    row !== undefined && page !== undefined && typeof row.options.id === "string" && row.options.id === page.options.key
+      && typeof row.component === "function" && typeof page.component === "function");
+  check("sidebar row: it is called 微信 Bot and sits after 插件 (0) and 自动化任务 (10)",
+    row !== undefined && (typeof row.options.label === "function" ? row.options.label() : row.options.label) === "微信 Bot" && row.options.order > 10);
+  bare.unserve();
+  check("sidebar row: both leave when the plugin's server half stops serving its form",
+    bare.of("sidebar.panellist").length === 0 && bare.of("main").length === 0);
+
+  /** Open the conversation on a host with the given services; returns what the page was told and what was opened. */
+  const openOn = (services, formValue) => {
+    const opened = [];
+    const full = { ...services };
+    if (full.uiWorkspace === "real") full.uiWorkspace = { openSession: (id) => { opened.push(id); } };
+    const h2 = host({ formValue, services: full });
+    mod.apply(h2.ctx);
+    h2.declare("main");
+    h2.declare("sidebar.panellist");
+    const props = h2.of("main")[0].options.inject();
+    let result;
+    let escaped = false;
+    try { result = props.openBot(); } catch { escaped = true; }
+    return { result, opened, escaped, props };
+  };
+  const ready = { ids: ["a", "wechat-main"], byId: {}, phase: "ready" };
+  const yes = openOn({ sessions: sessionsOf(ready), uiWorkspace: "real", workspaces: { list: { getSnapshot: () => ({ archivedSessionIds: [] }) } } });
+  check("sidebar row: one click opens the WeChat conversation (wechat-main unless the profile names another)",
+    yes.result === "opened" && yes.opened.length === 1 && yes.opened[0] === "wechat-main", JSON.stringify(yes.opened));
+  const named = openOn({ sessions: sessionsOf({ ids: ["bot-2"], phase: "ready" }), uiWorkspace: "real" }, { sessionId: "bot-2" });
+  check("sidebar row: a session id set in the profile is the one opened", named.result === "opened" && named.opened[0] === "bot-2");
+  check("sidebar row: while the session list is still loading it waits instead of saying there is none",
+    openOn({ sessions: sessionsOf({ ids: [], phase: "pending" }), uiWorkspace: "real" }).result === "loading");
+  const none = openOn({ sessions: sessionsOf({ ids: ["a"], phase: "ready" }), uiWorkspace: "real" });
+  check("sidebar row: no WeChat conversation yet → the page says so, nothing is opened", none.result === "missing" && none.opened.length === 0);
+  const shelved = openOn({ sessions: sessionsOf(ready), uiWorkspace: "real", workspaces: { list: { getSnapshot: () => ({ archivedSessionIds: ["wechat-main"] }) } } });
+  check("sidebar row: an archived conversation is not opened behind the user's back", shelved.result === "archived" && shelved.opened.length === 0);
+  check("sidebar row: a host without the navigation service gets a message, not an exception",
+    openOn({ sessions: sessionsOf(ready) }).result === "failed" && openOn({}).result === "failed" && !openOn({}).escaped);
+  const broken = openOn({ sessions: sessionsOf(ready), uiWorkspace: { openSession: () => { throw new Error("navigation refused"); } } });
+  check("sidebar row: a navigation error stays inside the page", broken.result === "failed" && !broken.escaped);
+  let pluginsThrew = false;
+  try { openOn({}).props.openPlugins(); } catch { pluginsThrew = true; }
+  check("sidebar row: 打开插件页 on a host without the layout service does nothing", !pluginsThrew);
+
+  // 纯聊天: the page is given the chat view's address; the conversation's header gets the way back.
+  const chatView = openOn({ sessions: sessionsOf(ready), uiWorkspace: "real" });
+  check("chat view: the page is given the chat page's address", chatView.props.chatUrl() === "/plugins/clawbot/chat/", chatView.props.chatUrl());
+  const namedChat = openOn({ sessions: sessionsOf(ready), uiWorkspace: "real" }, { chatName: "小助手" });
+  check("chat view: …with the name the bot goes by, when one is set", namedChat.props.chatUrl() === `/plugins/clawbot/chat/?name=${encodeURIComponent("小助手")}`);
+  const h4 = host({ services: { sessions: sessionsOf(ready) } });
+  mod.apply(h4.ctx);
+  h4.declare("conversation.session.header.actions");
+  const back = h4.of("conversation.session.header.actions")[0];
+  const backProps = back === undefined ? undefined : back.options.inject();
+  const headerSwitch = back === undefined ? undefined : back.component({ sessionId: "wechat-main", ...backProps });
+  check("chat view: the 纯聊天 / 完整会话 switch sits in the conversation header, for the WeChat conversation only",
+    back !== undefined && backProps.isBot("wechat-main") === true && backProps.isBot("other") === false
+      && back.component({ sessionId: "other", ...backProps }) === null
+      && typeof headerSwitch?.type === "function" && headerSwitch.props.view === "session");
+  check("chat view: in the header the switch comes right after the title, before the host's own buttons (智能体团队 -20)",
+    back !== undefined && back.options.order < -20, String(back && back.options.order));
+  // The page's bar shows the same switch in the same place, after the same title.
+  const botSrc = readFileSync(join(ROOT, "src/client.js"), "utf-8");
+  check("chat view: the page's bar and the header use one switch component",
+    typeof headerSwitch?.type === "function" && /h\(ViewSwitch, \{ view, onChat: toChat, onSession: toSession \}\)/.test(botSrc));
+  check("chat view: the row always opens 纯聊天 — no view is remembered in the browser",
+    !/localStorage/.test(botSrc) && /useState\("chat"\)/.test(botSrc));
+  // The session's own title is the folder DSH was started in (audit UI-9): the page never shows it.
+  const titled = openOn({ sessions: { list: { getSnapshot: () => ({ ids: ["wechat-main"], byId: { "wechat-main": { id: "wechat-main", displayTitle: "wechat-clawbot" } }, phase: "ready" }), subscribe: () => () => {} } }, uiWorkspace: "real" });
+  check("chat view: the page's title is 微信 Bot, not the session's title (the start folder's name)",
+    titled.props.botTitle.getSnapshot() === "微信 Bot" && chatView.props.botTitle.getSnapshot() === "微信 Bot",
+    titled.props.botTitle.getSnapshot());
+  check("chat view: …or what the bot is called on the web, when that is set",
+    namedChat.props.botTitle.getSnapshot() === "小助手" && typeof namedChat.props.botTitle.subscribe(() => {}) === "function");
+  check("chat view: the page is told which page the main area shows, to come back to 纯聊天",
+    typeof chatView.props.panels === "object" && typeof chatView.props.panels.subscribe === "function");
+  let backThrew = false;
+  try { back.options.inject().openChat(); } catch { backThrew = true; }
+  check("chat view: 纯聊天 on a host without the layout service does nothing", !backThrew);
+
+  const refusing = host({ refuse: ["main"] });
+  let refusedThrew = false;
+  try { mod.apply(refusing.ctx); refusing.declare("sidebar.panellist"); refusing.declare("main"); } catch { refusedThrew = true; }
+  check("sidebar row: a host that refuses the page gets no row either, and the bundle still loads",
+    !refusedThrew && refusing.of("sidebar.panellist").length === 0);
+  check("sidebar row: the settings card is still registered beside it",
+    (() => { const h3 = host(); mod.apply(h3.ctx); h3.declare("plugins.bundle.config"); return h3.of("plugins.bundle.config").length === 1; })());
+}
+
+// ------------------------- 「微信 Bot」页标题栏里的搜索框(页面顶上那一行太占地方)
+// 框在标题栏里,结果照样在聊天页里:框通过页面的 window.clawbotSearchHost 开搜。拿真的 lib/client.js,
+// 配一个只够跑一个组件的小 hooks 实现(状态、ref、effect),假的 iframe 记下页面被怎么调用。
+{
+  const vm = await import("node:vm");
+  const source = readFileSync(join(ROOT, "lib/client.js"), "utf-8");
+  let bundle;
+  const winListeners = {};
+  const win = {
+    __ModuleLoader__: { load: (m) => { bundle = m; } },
+    addEventListener: (type, fn) => { (winListeners[type] ||= []).push(fn); },
+    removeEventListener: (type, fn) => { winListeners[type] = (winListeners[type] || []).filter((g) => g !== fn); },
+    matchMedia: () => ({ matches: false }),
+  };
+  vm.runInNewContext(source, {
+    window: win, navigator: { platform: "MacIntel" },
+    console: { warn: () => {}, log: () => {}, error: () => {} },
+    setTimeout: (fn) => { fn(); return 0; }, clearTimeout: () => {},
+  });
+  // One component's hooks: state slots by call order, refs, effects run after the render (deps compared).
+  const runtime = () => {
+    const slots = [];
+    let at = 0;
+    let queue = [];
+    return {
+      begin() { at = 0; queue = []; },
+      useState(init) {
+        const k = at++;
+        if (!(k in slots)) slots[k] = typeof init === "function" ? init() : init;
+        return [slots[k], (v) => { slots[k] = typeof v === "function" ? v(slots[k]) : v; }];
+      },
+      useRef(v) { const k = at++; if (!(k in slots)) slots[k] = { current: v }; return slots[k]; },
+      useEffect(fn, deps) {
+        const k = at++;
+        const prev = slots[k];
+        if (prev && deps && prev.deps && deps.length === prev.deps.length && deps.every((d, j) => d === prev.deps[j])) return;
+        queue.push(() => { if (prev && prev.cleanup) prev.cleanup(); const c = fn(); slots[k] = { deps, cleanup: typeof c === "function" ? c : null }; });
+      },
+      flush() { for (const run of queue) run(); queue = []; },
+      unmount() { for (const s2 of slots) if (s2 && typeof s2.cleanup === "function") s2.cleanup(); },
+    };
+  };
+  let hooks = runtime();
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (v) => hooks.useState(v), useEffect: (f, d) => hooks.useEffect(f, d), useRef: (v) => hooks.useRef(v),
+    useMemo: (f) => f(), useCallback: (f) => f,
+  };
+  const mod = bundle.factory((id) => {
+    if (id === "react") return react;
+    if (id === "@deepseek-ai/dsh-client-store") return { createSnapshotStore: (v) => ({ getSnapshot: () => v, set: () => {}, subscribe: () => () => {} }) };
+    throw new Error(`no module ${id}`);
+  });
+  const entries = [];
+  const declared = new Set(["main", "sidebar.panellist"]);
+  mod.apply({
+    slots: {
+      inject: (key, cb) => { if (declared.has(key)) cb(); return () => {}; },
+      register: (options, component) => { entries.push({ options, component }); return () => {}; },
+    },
+    configForms: {
+      get: () => ({ getSnapshot: () => ({ status: "ready", writable: true, value: {}, user: {} }), subscribe: () => () => {}, set: () => {}, unset: () => {} }),
+      whileServed: (_ids, cb) => cb(),
+    },
+    effect: (run) => run(),
+    get: () => undefined,
+  });
+  const pageEntry = entries.find((e) => e.options.name === "main");
+  const walk = (node, test, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (Array.isArray(node)) { for (const n of node) walk(n, test, out); return out; }
+    if (test(node)) out.push(node);
+    for (const c of node.children || []) walk(c, test, out);
+    return out;
+  };
+  const named = (name) => (n) => typeof n.type === "function" && n.type.name === name;
+
+  // The page in its chat view: the bar holds the field, the frame says the bar draws it.
+  const pageHooks = runtime();
+  const renderPage = () => { hooks = pageHooks; pageHooks.begin(); const t = pageEntry.component(pageEntry.options.inject()); pageHooks.flush(); return t; };
+  let pageTree = renderPage();
+  const searchEl = walk(pageTree, named("BotSearch"))[0];
+  const frameEl = walk(pageTree, (n) => n.type === "iframe")[0];
+  check("bar search: the chat view's bar has the search field, and the frame tells the page to leave its own row out",
+    searchEl !== undefined && frameEl !== undefined && frameEl.props["data-host-search"] === "1" && frameEl.props.ref === searchEl.props.frameRef);
+  const sw = walk(pageTree, named("ViewSwitch"))[0];
+  sw.props.onSession();
+  pageTree = renderPage();
+  check("bar search: the 完整会话 view has no search field (the conversation has the host's own)",
+    walk(pageTree, named("BotSearch")).length === 0);
+
+  // The field on its own, with a frame that records what the page is asked.
+  const calls = [];
+  const frameListeners = {};
+  const frame = {
+    contentWindow: { clawbotSearchHost: Object.fromEntries(["input", "submit", "mode", "close", "reopen"].map((fn) => [fn, (...a) => calls.push([fn, ...a])])) },
+    addEventListener: (type, fn) => { (frameListeners[type] ||= []).push(fn); },
+    removeEventListener: (type, fn) => { frameListeners[type] = (frameListeners[type] || []).filter((g) => g !== fn); },
+  };
+  let barShown = true;
+  const frameRef = { current: frame };
+  const barRef = { current: { isConnected: true, getClientRects: () => (barShown ? [{}] : []) } };
+  const fieldHooks = runtime();
+  let focused = 0;
+  const renderField = () => {
+    hooks = fieldHooks; fieldHooks.begin();
+    const t = searchEl.type({ frameRef, barRef });
+    const input = walk(t, (n) => n.type === "input")[0];
+    if (input && input.props.ref) input.props.ref.current = { focus: () => { focused += 1; }, select: () => {}, blur: () => {} };
+    fieldHooks.flush();
+    return t;
+  };
+  let tree = renderField();
+  const input = () => walk(tree, (n) => n.type === "input")[0];
+  const key = (k, extra = {}) => ({ key: k, keyCode: k === "Enter" ? 13 : 27, nativeEvent: { isComposing: false }, preventDefault() {}, currentTarget: { blur() {} }, ...extra });
+  check("bar search: the field reads like the page's did (⌘F on a Mac)",
+    input() !== undefined && input().props.placeholder === "搜索聊天记录（⌘F）" && input().props.value === "", input()?.props.placeholder);
+
+  const meaningButtons = () => walk(tree, (n) => n.type === "button" && (n.children || []).includes("按意思"));
+  check("bar search: no 按字 / 按意思 switch until the page says search by meaning is set up (none by default)",
+    meaningButtons().length === 0);
+  (frameListeners["clawbot:semantic"] || []).forEach((fn) => fn({ detail: true }));
+  tree = renderField();
+  check("bar search: …and the switch once it is", meaningButtons().length === 1);
+  input().props.onChange({ target: { value: "周报" } });
+  tree = renderField();
+  check("bar search: typing searches by words as you type (the page is given the words and the mode)",
+    JSON.stringify(calls.at(-1)) === JSON.stringify(["input", "周报", "keyword"]) && input().props.value === "周报", JSON.stringify(calls));
+  const before = calls.length;
+  input().props.onCompositionStart();
+  input().props.onChange({ target: { value: "周报w" } });
+  input().props.onChange({ target: { value: "周报wa" } });
+  const midway = calls.length;
+  input().props.onCompositionEnd({ target: { value: "周报哇" } });
+  input().props.onKeyDown(key("Enter", { keyCode: 229, nativeEvent: { isComposing: true } }));
+  tree = renderField();
+  check("bar search: while a Chinese input method is composing nothing is searched; the chosen word is, and its Enter is not a submit",
+    midway === before && calls.length === before + 1 && JSON.stringify(calls.at(-1)) === JSON.stringify(["input", "周报哇", "keyword"]), JSON.stringify(calls.slice(before)));
+  input().props.onChange({ target: { value: "周报" } });
+  tree = renderField();
+  input().props.onKeyDown(key("Enter"));
+  check("bar search: Enter searches now", JSON.stringify(calls.at(-1)) === JSON.stringify(["submit", "周报", "keyword"]));
+
+  const modeButtons = walk(tree, (n) => n.type === "button" && (n.children || []).includes("按意思"));
+  modeButtons[0]?.props.onClick();
+  tree = renderField();
+  check("bar search: 按意思 switches the page's mode with the words in the field, and the field asks for Enter",
+    JSON.stringify(calls.at(-1)) === JSON.stringify(["mode", "semantic", "周报"]) && input().props.placeholder === "说说想找什么，按回车（⌘F）", JSON.stringify(calls.at(-1)));
+  const pressed = walk(tree, (n) => n.type === "button" && n.props["aria-pressed"] === true).map((b) => b.children.join(""));
+  check("bar search: the mode buttons say which one is on", pressed.length === 1 && pressed[0] === "按意思", pressed.join());
+  input().props.onFocus();
+  check("bar search: back in the field, the page reopens its last results", JSON.stringify(calls.at(-1)) === JSON.stringify(["reopen"]));
+  const n0 = calls.length;
+  (frameListeners.load || []).forEach((fn) => fn());
+  check("bar search: the page reloaded → it is given the field's words again",
+    calls.length === n0 + 1 && JSON.stringify(calls.at(-1)) === JSON.stringify(["input", "周报", "semantic"]), JSON.stringify(calls.at(-1)));
+  (frameListeners["clawbot:semantic"] || []).forEach((fn) => fn({ detail: false }));
+  tree = renderField();
+  check("bar search: search by meaning switched off → the switch goes and the field is back to words",
+    meaningButtons().length === 0 && input().props.placeholder === "搜索聊天记录（⌘F）", input().props.placeholder);
+  const clearBtn = walk(tree, (n) => n.type === "button" && (n.children || []).includes("×"))[0];
+  check("bar search: a × clears the field when there are words in it", clearBtn !== undefined);
+  input().props.onKeyDown(key("Escape"));
+  tree = renderField();
+  check("bar search: Esc empties the field and closes the page's results",
+    JSON.stringify(calls.at(-1)) === JSON.stringify(["close"]) && input().props.value === ""
+      && walk(tree, (n) => n.type === "button" && (n.children || []).includes("×")).length === 0);
+
+  focused = 0;
+  (frameListeners["clawbot:find"] || []).forEach((fn) => fn());
+  tree = renderField();
+  check("bar search: ⌘F in the page (it sends clawbot:find to its frame) focuses the field, opened on a narrow bar",
+    focused === 1 && /bot-search-open/.test(tree.props.className), tree.props.className);
+  const cmdF = (extra = {}) => { let stopped = false; const ev = { metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, key: "f", preventDefault() {}, stopPropagation() { stopped = true; }, ...extra }; (winListeners.keydown || []).forEach((fn) => fn(ev)); return stopped; };
+  focused = 0;
+  const took = cmdF();
+  check("bar search: ⌘F elsewhere on the page (the bar, the sidebar) focuses the field too", took && focused === 1);
+  focused = 0;
+  const shifted = cmdF({ shiftKey: true });
+  barShown = false;
+  const hidden = cmdF();
+  barShown = true;
+  check("bar search: ⇧⌘F, or ⌘F while this page is not on screen, is left to the host", !shifted && !hidden && focused === 0);
+  hooks = fieldHooks; fieldHooks.unmount();
+  check("bar search: leaving the page lets go of ⌘F and of the frame's events",
+    (winListeners.keydown || []).length === 0 && (frameListeners["clawbot:find"] || []).length === 0 && (frameListeners.load || []).length === 0
+      && (frameListeners["clawbot:semantic"] || []).length === 0);
 }
 
 // ------------------------- 派活默认模型:设置卡片上能选
@@ -4795,6 +5688,423 @@ function check(name, ok, detail) {
   check("dispatch model: the depth list is the chosen model's (from the same catalogue as the bot's own)",
     /const taskEfforts = \(taskModelRow && taskModelRow\.efforts\) \|\| \[\];/.test(clientSrc)
       && /if \(next === ""\) clear\("taskEffort"\); else set\("taskEffort", next\);/.test(block));
+}
+
+// ------------------------- 重启时已经在等的消息(审查 G1a F2):启动预热和第一条消息同时要 agent,只恢复一次
+// 以前 index.ts 的预热(void bridge.ensureAgent())和 drainQueue 一起进了 ensureAgent,两边都 resume:宿主一个会话只给
+// 一个写入者,第二个报 SessionAlreadyOwnedError。0.2.2 上丢的是那条消息(那一轮失败,机主收不到回复),0.3 上是预热
+// (旧提醒迁移、识图和空闲压缩的自检被跳过)。这里的假宿主照 DSH 的规矩:resume 期间会话归它,别人再 resume 就报错。
+{
+  const { WechatBridge } = await import(join(ROOT, "lib/bridge.js"));
+  const { DEFAULT_CONFIG } = await import(join(ROOT, "lib/config.js"));
+  const { markSessionCreated } = await import(join(ROOT, "lib/state.js"));
+  const { setLogLevel } = await import(join(ROOT, "lib/ilink/util/logger.js"));
+  setLogLevel("error");
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const named = (name, message) => Object.assign(new Error(message), { name });
+  const fakeHost = (sessionId, opts = {}) => {
+    const store = new Map();
+    const calls = { resume: 0, create: 0, setup: 0 };
+    let owner;
+    const agentCtx = () => ({ get: (name) => (name === "agentPresets" ? opts.presets : undefined), tools: { register: () => () => {} }, on: () => () => {} });
+    const open = async (setup) => {
+      const agent = { id: sessionId, ctx: agentCtx(), session: { id: sessionId, header: {} }, status: "idle" };
+      calls.setup += 1;
+      await setup(agent.ctx);
+      await sleep(30); // the session's events are read and the agent is set up
+      store.set(sessionId, agent);
+      return { agent, dispose: async () => { store.delete(sessionId); owner = undefined; } };
+    };
+    const agents = {
+      get: (id) => store.get(String(id)),
+      list: () => [...store.values()],
+      resume: async ({ setup }) => {
+        calls.resume += 1;
+        if (opts.resume) return opts.resume({ store, calls });
+        if (owner !== undefined) throw named("SessionAlreadyOwnedError", `session "${sessionId}" already has an active writer`);
+        owner = calls.resume;
+        try { return await open(setup); } catch (err) { owner = undefined; throw err; }
+      },
+      create: async () => {
+        calls.create += 1;
+        if (opts.create) return opts.create();
+        throw named("SessionAlreadyExistsError", `session "${sessionId}" already exists`);
+      },
+    };
+    const ctx = { agents, get: (name) => (name === "loader" ? { await: () => sleep(5) } : undefined), on: () => () => {} };
+    return { ctx, calls, store };
+  };
+  const makeBridge = (host, sessionId) => new WechatBridge(host.ctx, {
+    ...DEFAULT_CONFIG, sessionId, autoMemory: false, idleCompaction: false, claudePeer: false, codexPeer: false, macCalendar: false, petBridge: false,
+  }, async () => {}, { getAccount: () => null, getContextToken: () => "", pending: { hasFor: () => false, size: 0, popFor: () => undefined } });
+
+  {
+    const id = "race-a";
+    markSessionCreated(id);
+    const host = fakeHost(id);
+    const bridge = makeBridge(host, id);
+    const [warm, turn] = await Promise.allSettled([bridge.ensureAgent(), bridge.ensureAgent()]);
+    check("ensureAgent: the warm-up and the first message asking at once resume the session once, and both get the agent",
+      host.calls.resume === 1 && host.calls.create === 0 && warm.status === "fulfilled" && turn.status === "fulfilled" && warm.value === turn.value && warm.value === host.store.get(id),
+      JSON.stringify({ calls: host.calls, warm: warm.status === "rejected" ? String(warm.reason) : "ok", turn: turn.status === "rejected" ? String(turn.reason) : "ok" }));
+    const later = await bridge.ensureAgent();
+    check("ensureAgent: a later call gets the same agent without resuming again", later === warm.value && host.calls.resume === 1 && host.calls.setup === 1, JSON.stringify(host.calls));
+    await bridge.dispose();
+  }
+  {
+    // One that fails: everyone waiting gets the failure, and the next call tries again (nothing left stuck).
+    const id = "race-b";
+    markSessionCreated(id);
+    const host = fakeHost(id, { resume: async () => { throw new Error("disk unreadable"); }, create: async () => { throw new Error("create refused"); } });
+    const bridge = makeBridge(host, id);
+    const both = await Promise.allSettled([bridge.ensureAgent(), bridge.ensureAgent()]);
+    const again = await bridge.ensureAgent().then(() => "ok", (err) => String(err));
+    check("ensureAgent: a failed open fails everyone who waited for it once, and the next call tries again",
+      both.every((r) => r.status === "rejected" && /create refused/.test(String(r.reason))) && host.calls.resume === 2 && host.calls.create === 2 && /create refused/.test(again),
+      JSON.stringify({ calls: host.calls, both: both.map((r) => r.status), again }));
+    await bridge.dispose();
+  }
+  {
+    // Someone else (the host itself, for a reminder due at startup) resumed it in the meantime: use that agent.
+    const id = "race-c";
+    markSessionCreated(id);
+    let hostAgent;
+    const host = fakeHost(id, {
+      resume: async ({ store }) => {
+        hostAgent = { id, ctx: { get: () => undefined, tools: { register: () => () => {} }, on: () => () => {} }, session: { id, header: {} }, status: "running" };
+        store.set(id, hostAgent);
+        throw named("SessionAlreadyOwnedError", `session "${id}" already has an active writer`);
+      },
+    });
+    const bridge = makeBridge(host, id);
+    const got = await bridge.ensureAgent().then((a) => a, (err) => String(err));
+    check("ensureAgent: a resume refused because the host resumed the session meanwhile takes that live agent (no create, no failure)",
+      got === hostAgent && host.calls.create === 0, typeof got === "string" ? got : JSON.stringify(host.calls));
+    await bridge.dispose();
+  }
+  {
+    // The owner's choice: while the default agent preset runs code (PTC), the WeChat session mounts standard.
+    const mounted = [];
+    const presets = (defaultId, refuse = false) => ({
+      compositionInventory: async () => [
+        { id: "standard", isDefault: defaultId === "standard", rows: [{ moduleName: "@deepseek-ai/dsh-tool-fs", enabled: true }] },
+        { id: "ptc", isDefault: defaultId === "ptc", rows: [{ moduleName: "@deepseek-ai/dsh-tool-registry-ptc", enabled: true }] },
+      ],
+      mount: async (_ctx, id) => {
+        mounted.push(id ?? "default");
+        if (refuse && id !== undefined) throw new Error("standard refused");
+        return { id: id ?? defaultId };
+      },
+    });
+    const cases = [
+      ["preset-ptc", presets("ptc"), "standard", "a PTC default → the WeChat session mounts standard"],
+      ["preset-std", presets("standard"), "default", "a standard default → the default, as before"],
+      ["preset-refused", presets("ptc", true), "standard,default", "standard refusing to mount → the default after all (the session still gets its tools)"],
+    ];
+    for (const [id, roster, want, what] of cases) {
+      markSessionCreated(id);
+      mounted.length = 0;
+      const host = fakeHost(id, { presets: roster });
+      const bridge = makeBridge(host, id);
+      const agent = await bridge.ensureAgent().then((a) => a, (err) => String(err));
+      check(`ensureAgent: ${what}`, typeof agent === "object" && mounted.join() === want, `${mounted.join()} ${typeof agent === "string" ? agent : ""}`);
+      await bridge.dispose();
+    }
+  }
+}
+
+// ------------------------- 状态文件夹只有自己能读(audit SEC-08):文件夹 0700、聊天和记忆的文件 0600,日志不记记忆原文
+if (process.platform !== "win32") {
+  const { lockStateDir, saveContextToken, markSessionCreated: markCreated } = await import(join(ROOT, "lib/state.js"));
+  const { appendMemoryEntry } = await import(join(ROOT, "lib/memory.js"));
+  const { recordQuoteMessage } = await import(join(ROOT, "lib/quote-history.js"));
+  const { getSyncBufFilePath, saveGetUpdatesBuf } = await import(join(ROOT, "lib/ilink/storage/sync-buf.js"));
+  const prevState = process.env.CLAWBOT_STATE_DIR;
+  const root = mkdtempSync(join(tmpdir(), "clawbot-modes-"));
+  const mode = (p) => (statSync(p).mode & 0o777).toString(8);
+  try {
+    // An older version's folder: everything readable by others.
+    const old = join(root, "old");
+    for (const sub of ["", "accounts", "inbound", "sessions"]) { mkdirSync(join(old, sub), { recursive: true }); chmodSync(join(old, sub), 0o755); }
+    mkdirSync(join(old, "openclaw-weixin", "accounts"), { recursive: true });
+    for (const sub of ["openclaw-weixin", "openclaw-weixin/accounts"]) chmodSync(join(old, sub), 0o755);
+    const openFiles = ["memory.md", "quote-history.json", "accounts/a.context-tokens.json", "sessions/wechat-main.json", "openclaw-weixin/accounts/a.sync.json"];
+    for (const f of openFiles) { writeFileSync(join(old, f), "{}"); chmodSync(join(old, f), 0o644); }
+    writeFileSync(join(old, "notes.txt"), "x");
+    chmodSync(join(old, "notes.txt"), 0o644);
+    process.env.CLAWBOT_STATE_DIR = old;
+    const changed = lockStateDir();
+    check("state folder: at start the folder and its accounts / inbound / sessions folders become 0700, an older version's memory, quotes, context tokens, session marker and sync cursor 0600",
+      changed === 11 && ["", "accounts", "inbound", "sessions", "openclaw-weixin", "openclaw-weixin/accounts"].every((sub) => mode(join(old, sub)) === "700") && openFiles.every((f) => mode(join(old, f)) === "600"),
+      `${changed} ${["", "accounts", "inbound", "sessions"].map((sub) => mode(join(old, sub))).join()} ${openFiles.map((f) => mode(join(old, f))).join()}`);
+    check("state folder: …a file it does not know is left as it is (the folder already keeps others out), and a second start changes nothing",
+      mode(join(old, "notes.txt")) === "644" && lockStateDir() === 0);
+    check("state folder: on Windows nothing is changed (the modes mean nothing there)", lockStateDir("win32") === 0);
+
+    // A new install: made private, and every file written there 0600.
+    const fresh = join(root, "fresh", "state");
+    process.env.CLAWBOT_STATE_DIR = fresh;
+    lockStateDir();
+    saveContextToken("acct", "user-1", "tok");
+    markCreated("wechat-main");
+    appendMemoryEntry("基本档案", "喜欢喝乌龙茶");
+    recordQuoteMessage({ msgId: "m-1", text: "你好", time: 1 });
+    saveGetUpdatesBuf(getSyncBufFilePath("acct"), "buf");
+    const written = ["accounts/acct.context-tokens.json", "sessions/wechat-main.json", "memory.md", "quote-history.json", "openclaw-weixin/accounts/acct.sync.json"];
+    check("state folder: a new one is 0700, and the context tokens, session marker, memory, quotes and sync cursor are written 0600 in 0700 folders",
+      mode(fresh) === "700" && mode(join(fresh, "accounts")) === "700" && mode(join(fresh, "sessions")) === "700"
+        && written.every((f) => existsSync(join(fresh, f)) && mode(join(fresh, f)) === "600"),
+      `${mode(fresh)} ${written.map((f) => (existsSync(join(fresh, f)) ? `${f}=${mode(join(fresh, f))}` : `${f}=missing`)).join(" ")}`);
+  } finally {
+    process.env.CLAWBOT_STATE_DIR = prevState;
+    rmSync(root, { recursive: true, force: true });
+  }
+  const toolSrc = readFileSync(join(ROOT, "src/tool.ts"), "utf-8");
+  const memorySrc = readFileSync(join(ROOT, "src/memory.ts"), "utf-8") + readFileSync(join(ROOT, "src/memory-auto.ts"), "utf-8");
+  check("memory log: remember_user_info and the automatic capture log the size and the section, never what was remembered",
+    !/logger\.\w+\(`[^`]*content=\$\{/.test(toolSrc + memorySrc) && !/LLM captured "\$\{result\.fact\}"/.test(memorySrc)
+      && /remember_user_info: section=\$\{section \?\? "基本档案"\} changed=\$\{changed\} chars=/.test(toolSrc));
+}
+
+// ---------------------------------------- public comments quote nobody and date nothing of the owner's (G5 review F6)
+{
+  // Everything that goes public and holds comments: src, the chat page, the tests (fixtures are data).
+  const walk = (dir) => readdirSync(join(ROOT, dir)).flatMap((name) => {
+    const rel = `${dir}/${name}`;
+    if (statSync(join(ROOT, rel)).isDirectory()) return name === "fixtures" ? [] : walk(rel);
+    return /\.(ts|js|mjs|html|css)$/.test(name) ? [rel] : [];
+  });
+  const files = ["src", "assets", "test"].flatMap(walk);
+  const comment = /^\s*(\/\/|\*|\/\*|<!--)|\s\/\/\s/;
+  // Words after a colon put in the owner's mouth, or a day stuck to the owner (either order).
+  const quoted = /(the owner|机主)\s*[:：]\s*(?:[「“"]|\p{Script=Han})/iu;
+  const dated = /(\bowner\b|机主)[,，:：\s]{0,3}\(?\d{1,2}-\d{2}\b|\b\d{1,2}-\d{2}\)?[,，:：\s]{0,3}\(?(the owner\b|owner\b|机主)/i;
+  const hits = files.flatMap((f) => readFileSync(join(ROOT, f), "utf-8").split("\n").flatMap((line, i) => {
+    const m = comment.exec(line);
+    const text = m === null ? "" : line.slice(m.index);
+    return quoted.test(text) || dated.test(text) ? [`${f}:${i + 1}`] : [];
+  }));
+  check("public comments: nobody's words put in the owner's mouth, no day of the owner's (src, the chat page, the tests)",
+    files.length > 50 && hits.length === 0, hits.join(" "));
+}
+
+// ------------------------------------ the manual says what the plugin logs and does; the READMEs gate (G6 review)
+{
+  // Log lines the manual and the READMEs quote in backticks under a prefix the plugin logs with ("backlog: …")
+  // must be lines the code prints: readers grep for them. Four were wordings of older versions, gone since.
+  const WILD = null;
+  // A logger call's message, read from its source at `at`: literal characters, WILD where the code fills in.
+  const logTokens = (text, at) => {
+    let i = at;
+    const out = [];
+    const skipQuoted = (q) => { i += 1; while (i < text.length && text[i] !== q) i += text[i] === "\\" ? 2 : 1; i += 1; };
+    const skipTemplate = () => {
+      i += 1;
+      while (i < text.length && text[i] !== "`") {
+        if (text[i] === "\\") i += 2;
+        else if (text[i] === "$" && text[i + 1] === "{") { i += 2; skipExpr("}"); i += 1; }
+        else i += 1;
+      }
+      i += 1;
+    };
+    // Up to (not over) one of `stops` outside brackets, strings and templates.
+    const skipExpr = (stops) => {
+      let depth = 0;
+      while (i < text.length) {
+        const c = text[i];
+        if (depth === 0 && stops.includes(c)) return;
+        if (c === '"' || c === "'") skipQuoted(c);
+        else if (c === "`") skipTemplate();
+        else {
+          if ("([{".includes(c)) depth += 1;
+          else if (")]}".includes(c)) { if (depth === 0) return; depth -= 1; }
+          i += 1;
+        }
+      }
+    };
+    for (;;) {
+      while (/\s/.test(text[i] ?? "")) i += 1;
+      const c = text[i];
+      if (c === "`") {
+        i += 1;
+        while (i < text.length && text[i] !== "`") {
+          if (text[i] === "\\") { out.push(text[i + 1]); i += 2; }
+          else if (text[i] === "$" && text[i + 1] === "{") { i += 2; skipExpr("}"); i += 1; out.push(WILD); }
+          else { out.push(text[i]); i += 1; }
+        }
+        i += 1;
+      } else if (c === '"' || c === "'") {
+        i += 1;
+        while (i < text.length && text[i] !== c) {
+          if (text[i] === "\\") { out.push(text[i + 1]); i += 2; } else { out.push(text[i]); i += 1; }
+        }
+        i += 1;
+      } else {
+        skipExpr("+,)");
+        out.push(WILD);
+      }
+      while (/\s/.test(text[i] ?? "")) i += 1;
+      if (text[i] !== "+") return out;
+      i += 1;
+    }
+  };
+  const PREFIX = /^([A-Za-z][\w .-]*?): /;
+  const templates = new Map();
+  for (const name of readdirSync(join(ROOT, "src")).filter((n) => n.endsWith(".ts"))) {
+    const text = readFileSync(join(ROOT, "src", name), "utf-8");
+    for (const m of text.matchAll(/\blogger\.(?:info|warn|error|debug)\(\s*/g)) {
+      const tokens = logTokens(text, m.index + m[0].length);
+      const head = tokens.indexOf(WILD) === -1 ? tokens : tokens.slice(0, tokens.indexOf(WILD));
+      const p = PREFIX.exec(head.join(""));
+      if (p !== null) templates.set(p[1], [...(templates.get(p[1]) ?? []), tokens]);
+    }
+  }
+  // A quoted line's gaps: …, <a name>, a lone N; it may also stop before the line does.
+  const docTokens = (line) => {
+    const out = [];
+    const s = line.replace(/\\\|/g, "|");
+    let last = 0;
+    for (const m of s.matchAll(/…|\.\.\.|<[^<>\s][^<>]{0,24}>|(?<!\w)N(?!\w)/gu)) {
+      out.push(...s.slice(last, m.index).split(""), WILD);
+      last = m.index + m[0].length;
+    }
+    out.push(...s.slice(last).split(""), WILD);
+    return out;
+  };
+  // Whether one printed line can fit both. A gap of the doc's takes anything of the code's. What the code fills
+  // in takes the doc's own text, never its gaps nor the ; ( ) that frame a log line, and only one word of it
+  // (no spaces), except at the very end of the line while the two are in step: all of the code's text right
+  // before that end met the doc's text, none of it went into a gap of the doc's (else a generic
+  // `backlog: ${file} … ${err}` swallows any doc line). State: positions in both, and whether they are in step.
+  const fits = (doc, tpl) => {
+    const n = doc.length;
+    const m = tpl.length;
+    const tail = tpl[m - 1] === WILD ? m - 1 : -1;
+    const seen = new Set();
+    const todo = [[0, 0, 1]];
+    while (todo.length > 0) {
+      const [i, j, step] = todo.pop();
+      const key = (i * (m + 1) + j) * 2 + step;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (i === n && j === m) return true;
+      const d = i < n ? doc[i] : undefined;
+      const t = j < m ? tpl[j] : undefined;
+      if (i < n && d === WILD) {
+        todo.push([i + 1, j, step]);
+        if (j < m) todo.push([i, j + 1, t === WILD ? step : 0]);
+      }
+      if (j < m && t === WILD) {
+        todo.push([i, j + 1, step]);
+        if (i < n && d !== WILD && !/[;()]/.test(d) && (!/\s/.test(d) || (j === tail && step === 1))) todo.push([i + 1, j, step]);
+      }
+      if (i < n && j < m && d !== WILD && t !== WILD && d === t) todo.push([i + 1, j + 1, j === 0 || tpl[j - 1] === WILD ? 1 : step]);
+    }
+    return false;
+  };
+  const printed = (line) => {
+    const p = PREFIX.exec(line);
+    return p !== null && (templates.get(p[1]) ?? []).some((t) => fits(docTokens(line), t));
+  };
+  const quotes = [];
+  for (const doc of ["wechat-clawbot-INSTALL.md", "README.md", "README.zh.md"]) {
+    readFileSync(join(ROOT, doc), "utf-8").split("\n").forEach((text, at) => {
+      for (const q of text.matchAll(/`([^`\n]+)`/g)) {
+        const p = PREFIX.exec(q[1]);
+        if (p !== null && templates.has(p[1])) quotes.push({ where: `${doc}:${at + 1}`, line: q[1] });
+      }
+    });
+  }
+  const stale = quotes.filter((q) => !printed(q.line));
+  check("docs: every log line the manual and the READMEs quote is one the code prints (gaps written …, <name> or N)",
+    templates.size > 50 && quotes.length >= 20 && stale.length === 0, stale.map((q) => `${q.where} ${q.line}`).join(" | "));
+  const wrong = [
+    "backlog: WeChat will not let the bot write first now; kept a … until they write again",
+    "backlog: sent N kept message(s) to … after answering them",
+    "backlog: sent N kept messages to … after answering them",
+    "backlog: sent N kept messages to …",
+    "backlog: sent N kept messages to all of them after answering them",
+    "ensureTools: WeChat tools registered (Codex tools on)",
+    "reminder-fallback: a reminder's turn failed before anything reached …; sending the reminder itself (…)",
+  ];
+  const right = [
+    "backlog: kept a text for <to> (window) until they write again",
+    "ensureTools: WeChat tools registered (…, Codex tools on, …)",
+    "network: connecting now waits up to 2000 ms per address",
+    "sendTextTo: failed to <to>: … fetch failed",
+    "memory-auto: 判定调用未正常结束(error) … does not support reasoning effort \"off\"",
+  ];
+  check("docs: …and that check tells the manual's old 1.x log lines from the ones the code prints",
+    wrong.every((line) => !printed(line)) && right.every(printed),
+    JSON.stringify({ passed: wrong.filter(printed), missed: right.filter((line) => !printed(line)) }));
+
+  // The manual's Node.js row asks for what DSH itself needs (its package.json engines), not the plugin's own
+  // >=22, which only `npx … clawbot login` uses: DSH 0.2.2 >=24.9.0, 0.3 ^24.22.3 || >=26.13.1.
+  const install = readFileSync(join(ROOT, "wechat-clawbot-INSTALL.md"), "utf-8");
+  const nodeRow = install.split("\n").find((l) => /^\|\s*Node\.js\s*\|/.test(l)) ?? "";
+  const named = (v) => nodeRow.includes(v.replace(/(\.0)+$/, ""));
+  check("INSTALL: the Node.js row asks for what DSH 0.2.2 and 0.3 need (24.9; 24.22.3 or 26.13.1), not the plugin's own 22",
+    ["24.9.0", "24.22.3", "26.13.1"].every(named), nodeRow);
+  let engines = "";
+  try { engines = JSON.parse(readFileSync(join(NPX, "@deepseek-ai/dsh/package.json"), "utf-8")).engines?.node ?? ""; } catch { /* reported below */ }
+  const floors = [...engines.matchAll(/\d+\.\d+\.\d+/g)].map((m) => m[0]);
+  check(`INSTALL: …and DSH ${HOST_VERSION} (engines.node ${engines || "unreadable"}) asks for no Node.js the row leaves out`,
+    floors.length > 0 && floors.every(named), nodeRow.slice(0, 200));
+
+  // 「停」 with nothing to stop (bridge.ts stopRound): a plain message for the bot, unless it follows a stop, within
+  // STOP_NOTE_TTL_MS and before their next message; then 「现在没有在做的事。」, once (quick-reply.mjs, C6).
+  const Q = await import(join(ROOT, "lib/quick-reply.js"));
+  const stopItem = install.split("\n").find((l) => l.includes(Q.NOTHING_RUNNING_LINE)) ?? "";
+  check(`INSTALL: 「停」 with nothing under way goes to the bot as a message; 「${Q.NOTHING_RUNNING_LINE}」 only after a stop, within its ${Q.STOP_NOTE_TTL_MS / 60_000} minutes`,
+    /普通消息/.test(stopItem) && /停下之后/.test(stopItem) && stopItem.includes(`${Q.STOP_NOTE_TTL_MS / 60_000} 分钟`), stopItem.slice(0, 240));
+
+  // The READMEs are the owner's to edit; scripts/release-check.mjs (npm's prepack) keeps a stale one out of the
+  // package. Its rules, on fixed lines: the old range and Node, an unqualified "nothing is uploaded".
+  const { readmeProblems } = await import(pathToFileURL(join(ROOT, "scripts/release-check.mjs")).href);
+  const pkgR = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8"));
+  const oldReadme = [
+    "It replies with the AI you use in DSH and does not upload your information.",
+    "- DSH **0.1.7 – 0.2.2** (tested on 0.1.7-rc.2, 0.2.0-rc.2, 0.2.1-rc.2 and 0.2.2-rc.1), Node.js 22+ and pnpm",
+    "- **Where your messages go**: to the model configured for this session in DSH.",
+  ].join("\n");
+  const oldZh = [
+    "Clawbot 作为 DSH 插件，完全开源，使用 DSH 的 AI 进行回复，不会上传用户信息。",
+    "- DSH **0.1.7 到 0.2.2**（在 0.1.7-rc.2、0.2.0-rc.2、0.2.1-rc.2 和 0.2.2-rc.1 上测过），以及 Node.js 22+、pnpm",
+    "- **消息去哪**：发给你为这个 DSH 会话配置的模型。",
+  ].join("\n");
+  const newEn = [
+    "It replies with the AI you use in DSH and does not upload your information (except for the optional semantic search).",
+    "- DSH **0.2.2 to 0.3.x** (tested on 0.2.2-rc.1, 0.3.0-rc.2, 0.3.0-rc.3 and 0.3.0-rc.4), with the Node.js version your DSH asks for (0.2.2: 24.9 or later; 0.3: 24.22.3 or later on Node 24, or 26.13.1 or later), and pnpm. On DSH 0.1.7–0.2.1, use `wechat-clawbot@1.4.1`",
+    "- **Where your messages go**: to the model configured for this session in DSH. If you set up search by meaning, the chat goes to that embeddings API too.",
+  ].join("\n");
+  const newZh = [
+    "Clawbot 作为 DSH 插件，完全开源，使用 DSH 的 AI 进行回复，不会上传用户信息（除了可选的语义搜索）。",
+    "- DSH **0.2.2 到 0.3.x**（在 0.2.2-rc.1、0.3.0-rc.2、0.3.0-rc.3 和 0.3.0-rc.4 上测过），Node.js 用 DSH 要求的版本（0.2.2 要 24.9 或更新；0.3 要 Node 24 的 24.22.3 或更新，或者 26.13.1 或更新），以及 pnpm。DSH 0.1.7 到 0.2.1 请用 `wechat-clawbot@1.4.1`",
+    "- **消息去哪**：发给你为这个 DSH 会话配置的模型。填了「按意思搜」的嵌入接口时，聊天记录也会发给那个接口。",
+  ].join("\n");
+  const words = ["0.1.7", "0.3", "Node.js 22", "nothing is uploaded", "where messages go"];
+  const flagged = [oldReadme, oldZh].map((text) => readmeProblems(text, pkgR));
+  check("release check: a README with the old DSH range, Node.js 22 and an unqualified \"does not upload\" is kept out of the package (both languages)",
+    flagged.every((found) => found.length === 5 && words.every((w) => found.some((p) => p.includes(w)))), JSON.stringify(flagged));
+  const passed = [newEn, newZh].map((text) => readmeProblems(text, pkgR));
+  check("release check: …and the proposed lines pass (both languages, the sentence sending older DSH to 1.4.1 allowed)",
+    passed.every((found) => found.length === 0), JSON.stringify(passed));
+  check("release check: npm runs it before packing (prepack), so the READMEs are checked before every npm pack and publish",
+    pkgR.scripts?.prepack === "node scripts/release-check.mjs" && pkgR.scripts?.["release-check"] === pkgR.scripts?.prepack, JSON.stringify(pkgR.scripts));
+  // Typed through a linked folder (macOS /tmp and /var are links), the script still checks: it compares real paths.
+  {
+    const { spawnSync } = await import("node:child_process");
+    const link = join(STATE, "release-check-link");
+    symlinkSync(ROOT, link, process.platform === "win32" ? "junction" : "dir");
+    const run = (dir) => spawnSync(process.execPath, [join(dir, "scripts", "release-check.mjs")], { encoding: "utf-8" });
+    const direct = run(ROOT), linked = run(link);
+    const said = (r) => `${r.stdout}${r.stderr}`;
+    check("release check: run through a linked folder it still checks (same exit code and words as the real path)",
+      direct.status === linked.status && said(direct) === said(linked) && /release check:/.test(said(linked)),
+      `real ${direct.status}, linked ${linked.status}: ${said(linked).slice(0, 160)}`);
+  }
+  const pending = ["README.md", "README.zh.md"].flatMap((f) => readmeProblems(readFileSync(join(ROOT, f), "utf-8"), pkgR).map((p) => `${f}: ${p}`));
+  if (pending.length > 0) results.push(`  · (not a failure) the READMEs still wait for the owner's edit; npm pack stops until then:\n      ${pending.join("\n      ")}`);
 }
 
 rmSync(STATE, { recursive: true, force: true });

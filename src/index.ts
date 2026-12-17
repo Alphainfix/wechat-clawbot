@@ -13,7 +13,7 @@ import path from "node:path";
 
 import type { Context } from "@deepseek-ai/cordis";
 
-import { normalizeConfig, snapshotConfig, HOT_FIELDS, type ClawbotConfig } from "./config.js";
+import { defaultSessionCwd, normalizeConfig, snapshotConfig, HOT_FIELDS, type ClawbotConfig } from "./config.js";
 import { WechatBridge } from "./bridge.js";
 import { InboundRouter } from "./inbound.js";
 import { prewarmSpeechHelper } from "./voice.js";
@@ -22,17 +22,19 @@ import { ApprovalRelay } from "./approvals.js";
 import { tryRegisterQuestionProvider } from "./questions.js";
 import { runMonitor } from "./monitor.js";
 import { PendingRegistry } from "./pending.js";
-import { watchAccountStore, type StateWatcher } from "./state.js";
+import { lockStateDir, watchAccountStore, type StateWatcher } from "./state.js";
 import { registerWechatGuidanceGlobal } from "./prompt.js";
-import { registerSubagentModelPolicy } from "./subagent-model.js";
 import { registerModelsRoute } from "./models-route.js";
 import { registerMcpRoutes } from "./mcp-route.js";
 import { registerOwnerNotifyTool } from "./owner-notify.js";
 import { onTaskSessionEvent, registerReportTaskTool, REPORT_TOOL, resumeCodexTasks, resumeDshTasks, taskTable } from "./tasks.js";
+import { installToolFences } from "./tool-fence.js";
 import { CalendarHelper, HELPER_NAME, registerCalendarStatusRoute } from "./mac-calendar.js";
 import { AlarmService, registerCardRoutes } from "./mac-alarms.js";
 import { CodexPeer } from "./codex-peer.js";
 import { claimInstance } from "./instance-guard.js";
+import { MonitorLock } from "./monitor-lock.js";
+import { removeMcpAddress, writeMcpAddress } from "./mcp-address.js";
 import { CodexProgressStore } from "./codex-progress.js";
 import { Backlog } from "./backlog.js";
 import { uploadFileTo } from "./tool.js";
@@ -52,6 +54,12 @@ import { raiseConnectAttemptTimeout } from "./ilink/api/api.js";
 import { stripEmoji, stripWechatCodes } from "./emoji.js";
 import { setLogLevel, logger } from "./ilink/util/logger.js";
 import { registerWorkspaceInstructionsFilter } from "./workspace-instructions.js";
+import { startPetBridge } from "./pet-route.js";
+import { startPetBar, type WechatLink } from "./pet-bar.js";
+import { startInbox } from "./inbox.js";
+import { registerInboxRoute } from "./inbox-route.js";
+import { registerChatRoutes } from "./chat-route.js";
+import { SessionId } from "@deepseek-ai/dsh-session";
 
 /** Stable Cordis plugin name for the clawbot row. */
 export const name = "clawbot";
@@ -77,6 +85,8 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
   const config = normalizeConfig(snapshotConfig(rawConfig));
   setLogLevel(config.logLevel);
   setBotAgent(config.botAgent);
+  // Chats, memory and tokens live in the state folder: only the owner may read it (audit SEC-08).
+  lockStateDir();
 
   // Node gives up on each of a server's addresses after 250–500 ms while
   // connecting, and WeChat's server is often slower than that to answer: every
@@ -94,6 +104,13 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
   /** The secretary needs the calendar, which is macOS only. Read live: both switches are hot. */
   const secretaryActive = (): boolean =>
     config.secretary === true && config.macCalendar === true && process.platform === "darwin";
+
+  /** The pet apps' token and streams following a flip of 「桌宠连接」 (set by startPetBridge below). */
+  let petSwitched: () => void = () => {};
+  /** The inbox following a flip of `inbox` or `inboxEvery` (set by startInbox below). */
+  let inboxSwitched: () => void = () => {};
+  /** The pet's status bar following a change (set by startPetBar below); `relist` reads the reminders again. */
+  let barChanged: (relist: boolean) => void = () => {};
 
   // Reads the running fiber's references on every call, so it always returns
   // the values the Loader last committed.
@@ -129,22 +146,47 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
     if (hot.some((key) => key === "provider" || key === "model" || key === "reasoningEffort")) {
       void bridge?.refreshSelection().catch((err) => {
         logger.warn(`refreshSelection 失败: ${String(err)}`);
+      }).finally(() => {
+        // The pet's status bar shows the model the bridge took, or kept (a model it cannot resolve is refused).
+        if (!superseded) barChanged(false);
       });
+    }
+    // The pet's status bar shows the model, and the next reminder of the session.
+    if (changed.some((key) => key === "sessionId" || key === "provider" || key === "model") && !superseded) {
+      barChanged(changed.includes("sessionId"));
+    }
+    // 「桌宠连接」 (petBridge) only lets the pet apps in: their token and open streams follow it; no tools change.
+    if (hot.includes("petBridge") && !superseded) {
+      try {
+        petSwitched();
+      } catch (err) {
+        logger.warn(`pet: could not follow the switch: ${String((err as Error).message ?? err).slice(0, 200)}`);
+      }
+    }
+    // The inbox's timer (and its token) follow its switch and its interval; no tools change.
+    if (hot.some((key) => key === "inbox" || key === "inboxEvery") && !superseded) {
+      try {
+        inboxSwitched();
+      } catch (err) {
+        logger.warn(`inbox: could not follow the switch: ${String((err as Error).message ?? err).slice(0, 200)}`);
+      }
     }
     // Switches that change WHICH tools the bot has. The tool list is fixed per
     // agent (and part of the prompt cache), so these restart the WeChat
     // listener in place: the old bridge takes its tools back (bridge.ts
     // releaseTools), the new one registers the new set. No plugin reload.
-    const toolSwitches = hot.filter(
-      (key) => key === "macCalendar" || key === "codexPeer" || key === "claudePeer",
-    );
+    const toolSwitches = hot.filter((key) => key === "macCalendar" || key === "codexPeer" || key === "claudePeer");
     if (toolSwitches.length > 0 && !superseded) {
-      if (hot.includes("codexPeer") && config.codexPeer !== true) codexPeer.close();
+      if (hot.includes("codexPeer") && config.codexPeer !== true) codexPeer.suspend();
       void (async () => {
         // Overlapping restarts share one stop (stopMonitor), then the first start
-        // wins; it reads the config as it is by then, every flip included.
-        await stopMonitor(`工具开关变了 [${toolSwitches.join(", ")}]`);
+        // wins; it reads the config as it is by then, every flip included. The
+        // cross-process lock stays this DSH's throughout: let go in between, another
+        // DSH on this computer could take the bot over (monitor-lock.ts).
+        await stopMonitor(`工具开关变了 [${toolSwitches.join(", ")}]`, { keepLock: true });
         if (!superseded) startMonitor();
+        // Not started again (the account is gone, or this instance was retired): the lock goes back.
+        releaseLock();
         if (hot.includes("macCalendar") && config.macCalendar === true && process.platform === "darwin" && !superseded) {
           // The owner is at the settings card right now: put the permission prompt up.
           // Its own catch: a failed build is not a failed listener restart.
@@ -230,23 +272,10 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
     }
   }
 
-  // Subagents delegated from the WeChat session run with max thinking:
-  // the main conversation is reasoningEffort=off for fast replies, but deep
-  // delegated tasks get full reasoning on DeepSeek Flash. The id has to be one
-  // the host's catalog still lists: 0.1.7 cut the built-in DeepSeek catalog to
-  // `deepseek-flash` / `deepseek-v4-pro`, and the old `deepseek-v4-flash` pin
-  // left every delegated task pointing at a model the router no longer knows.
-  try {
-    registerSubagentModelPolicy(ctx, {
-      sessionId: config.sessionId,
-      provider: "deepseek-official",
-      model: "deepseek-flash",
-      reasoningEffort: "max",
-    });
-    logger.info(`clawbot: subagent max-thinking policy registered (parent=${config.sessionId})`);
-  } catch (err) {
-    logger.warn(`clawbot: subagent model policy registration failed: ${String(err)}`);
-  }
+  // Subagents of the WeChat session run on the bot's own model. Until 2.0 the plugin
+  // pinned them to DeepSeek's own API at max effort; DSH 0.2.2 and later ignored that
+  // (installModelSelection takes one argument there), and on 0.1.7–0.2.1 it sent a
+  // subagent's whole conversation to DeepSeek whatever model the user had chosen.
 
   const pending = new PendingRegistry();
 
@@ -266,11 +295,53 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
       logger.warn(`calendar: could not prepare ${HELPER_NAME}: ${String((err as Error).message ?? err).slice(0, 300)}`));
   }
   const codexPeer = new CodexPeer(config, codexProgress, {
-    askWechat: (question, signal) => bridge?.askWechat(question, 300_000, signal) ?? Promise.resolve(null),
+    // Codex's permission requests and questions are the owner's to answer, never whoever else the
+    // allowlist lets chat with the bot: askOwner sends only to the account owner, and listens only
+    // once the question was delivered. Always on WeChat: they come whenever Codex's work needs
+    // them, not in a turn of the bot's, so a chat at the desktop pet earlier does not move them there.
+    // A wait of 0 (approvalTimeoutMs set to no limit) waits as long as a timer can.
+    askOwner: async (question, timeoutMs, signal) =>
+      (await bridge?.askOwner(question, timeoutMs > 0 ? timeoutMs : 2_147_483_647, signal, { desktop: false })) ?? { status: "no_owner" },
+    // What became of a permission request (已批准 / 已拒绝, or that time ran out), as for DSH's own (approvals.ts).
+    tellOwner: (text) => {
+      const owner = bridge?.ownerId();
+      if (owner) void sendText(owner, text).catch(() => {});
+    },
   });
   let router: InboundRouter | null = null;
   let monitorTask: Promise<void> | null = null;
   let currentAccount: ResolvedWeixinAccount | null = null;
+  // One bot per state folder across processes (monitor-lock.ts): DSH Desktop and dsh web on one
+  // computer, or a restarted host overlapping the old one, would otherwise both poll the account.
+  const monitorLock = new MonitorLock(
+    path.join(resolveStateDir(), "monitor.lock"),
+    process.versions.electron === undefined ? "dsh web" : "DSH 桌面版",
+  );
+  let lockRetry: ReturnType<typeof setTimeout> | undefined;
+  let lockBeat: ReturnType<typeof setInterval> | undefined;
+  /** Who holds the lock while this host waits; logged once per holder. */
+  let lockBlockedBy: string | undefined;
+  // Where clawbot-mcp finds this DSH (mcp-address.ts). Recorded only while this
+  // instance runs the bot, or when no account is bound at all (then there is no
+  // bot anywhere and MCP only serves the DSH sessions).
+  let hostOrigin: string | undefined;
+  const publishAddress = (): void => {
+    if (hostOrigin === undefined) return;
+    if (monitorTask !== null || !pickAccount()?.configured) writeMcpAddress(hostOrigin, monitorLock.instance);
+  };
+  /** Why notifications fail here although an account is bound. */
+  const unavailable = (): string | undefined => (lockBlockedBy === undefined
+    ? undefined
+    : `这台电脑上另一个 DSH（${lockBlockedBy}）正在运行这个微信 bot，通知要从那个 DSH 发；账号是绑着的，不用重新扫码`);
+  /** Another live DSH on this computer that runs the bot right now, as the log names it. */
+  const botElsewhere = (): string | undefined => {
+    try {
+      const holder = monitorLock.heldElsewhere();
+      return holder === undefined ? undefined : `${holder.host} (pid ${holder.pid})`;
+    } catch {
+      return undefined;
+    }
+  };
   /** Fresh per monitor start (an aborted controller cannot be reused). */
   let abort = new AbortController();
 
@@ -314,15 +385,23 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
     if (!resolved) return;
     hostSchedule = resolved;
     scoped.effect(() => () => {
-      if (hostSchedule === resolved) hostSchedule = undefined;
+      if (hostSchedule === resolved) {
+        hostSchedule = undefined;
+        barChanged(true);
+      }
     });
     carryOverLegacyReminders();
+    // The pet's status bar lists the reminders again after every stored change (pet-bar.ts).
+    (scoped.on as unknown as (name: string, cb: () => void) => () => void)("schedule/changed", () => barChanged(true));
+    barChanged(true);
   });
 
   // Session event feed: assistant replies for the WeChat session. Attached
   // once for the plugin lifetime; the bridge is looked up per event.
   ctx.on("session/event", (session, event) => {
     bridge?.onSessionEvent(session, event);
+    // A model picked for the WeChat session is the bot's from its next step (bridge.ts): the pet's status bar shows it.
+    if ((event.type as string) === "model/selection" && String(session.id) === config.sessionId) barChanged(false);
   });
 
   /** Send a text message back to one WeChat user through the bound account. */
@@ -347,27 +426,39 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
   // one WeChat message to the owner. Registered here rather than beside
   // registerModelsRoute because it needs `sendText` and the account getter,
   // both defined just above.
-  registerMcpRoutes(ctx, { config, sendText, getAccount: () => currentAccount, codexProgress, backlog });
+  registerMcpRoutes(ctx, {
+    config, sendText, getAccount: () => currentAccount, codexProgress, backlog, unavailable,
+    // Deferred: the route can report while apply() is still running (pickAccount is below).
+    onOrigin: (origin) => {
+      hostOrigin = origin;
+      queueMicrotask(publishAddress);
+    },
+  });
 
   // notify_wechat for every other DSH conversation, in every working directory:
   // registered on the root context, so it is global (owner-notify.ts). The
-  // WeChat conversation hides it (bridge.ts restrictTools) and the tool refuses
+  // WeChat conversation hides it (tool-fence.ts) and the tool refuses
   // it as well, because that conversation already has send_wechat_text.
   try {
-    registerOwnerNotifyTool(ctx, { config, sendText, getAccount: () => currentAccount, backlog });
+    registerOwnerNotifyTool(ctx, { config, sendText, getAccount: () => currentAccount, backlog, unavailable });
   } catch (err) {
     logger.warn(`notify_wechat: registration failed: ${String(err).slice(0, 200)}`);
   }
   // report_task for the conversations dispatch_task starts (tasks.ts), global like notify_wechat.
-  const taskDeps = { config, sendText, getAccount: () => currentAccount, backlog, table: () => taskTable() };
+  const taskDeps = { config, sendText, getAccount: () => currentAccount, backlog, unavailable, table: () => taskTable() };
   try {
     registerReportTaskTool(ctx, taskDeps);
-    // Codex tasks whose run was going when DSH stopped (detached, so still going or ended meanwhile).
-    resumeCodexTasks(taskTable());
+    // Codex runs that were going when DSH stopped: looked at by the DSH that runs the bot (resumeCodex below).
     // DSH tasks a restart cut off (only right after DSH started; a plugin reload leaves them alone).
-    resumeDshTasks(ctx, taskDeps);
+    resumeDshTasks(ctx, taskDeps, { botElsewhere });
   } catch (err) {
     logger.warn(`${REPORT_TOOL}: registration failed: ${String(err).slice(0, 200)}`);
+  }
+  // The inbox's route (inbox-route.ts): other apps hand the bot jobs. Off by default (403).
+  try {
+    registerInboxRoute(ctx, config);
+  } catch (err) {
+    logger.warn(`inbox: the route did not register: ${String(err).slice(0, 200)}`);
   }
 
   // What the settings card shows under the calendar switch. No event content —
@@ -404,18 +495,64 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
   // Set once a newer instance has taken over (see instance-guard.ts) or we were
   // unloaded: from then on nothing here may start talking to WeChat again.
   let superseded = false;
+  /** The WeChat link on the pet's status bar (pet-bar.ts); the real one once startPetBar runs below. */
+  let wechatLink: WechatLink = { starting() {}, poll() {}, down() {} };
+  /**
+   * The bot's other work, taken on whenever the listener starts here (the inbox's rounds, Codex
+   * runs a restart left going): set once those are up, below. Cheap and safe to repeat.
+   */
+  let onBotHere: () => void = () => {};
 
   const startMonitor = (): void => {
     if (monitorTask || superseded) return;
     const account = pickAccount();
     if (!account) {
       logger.info("startMonitor: no bound account; waiting for `clawbot login`");
+      wechatLink.down("no-account");
       return;
     }
     if (!account.configured) {
       logger.info("startMonitor: account not configured (no token)");
+      wechatLink.down("no-account");
       return;
     }
+    let lock: ReturnType<MonitorLock["acquire"]>;
+    try {
+      lock = monitorLock.acquire();
+    } catch (err) {
+      // A lock that cannot be read or written must not keep the bot from running.
+      logger.warn(`startMonitor: monitor.lock unusable, starting anyway: ${String(err)}`);
+      lock = { ok: true };
+    }
+    if (!lock.ok) {
+      const who = `${lock.holder.host} (pid ${lock.holder.pid})`;
+      if (lockBlockedBy !== who) {
+        logger.warn(`startMonitor: ${who} already runs this WeChat bot from the same folder; this DSH waits and looks again every 15 s`);
+      }
+      lockBlockedBy = who;
+      lockRetry ??= setTimeout(() => {
+        lockRetry = undefined;
+        if (!superseded) startMonitor();
+      }, 15_000);
+      lockRetry.unref?.();
+      return;
+    }
+    if (lockBlockedBy !== undefined) logger.info(`startMonitor: ${lockBlockedBy} no longer runs the WeChat bot; this DSH takes over`);
+    lockBlockedBy = undefined;
+    lockBeat ??= setInterval(() => {
+      let ours = true;
+      try {
+        ours = !monitorTask || monitorLock.beat();
+      } catch {
+        // a failed touch is not a takeover
+      }
+      if (ours) return;
+      logger.warn("startMonitor: another DSH on this computer took over the WeChat bot; stopping it here");
+      void stopMonitor("another DSH took over the WeChat bot").then(() => {
+        if (!superseded) startMonitor();
+      });
+    }, 30_000);
+    lockBeat.unref?.();
     currentAccount = account;
     bridge = new WechatBridge(ctx, config, sendText, {
       codexPeer,
@@ -425,6 +562,8 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
       backlog,
       calendarHelper,
       alarms,
+      // A failed 「任务」's title and next time, and its quiet re-run (audit A4/B2).
+      schedule: () => hostSchedule,
       // A kept file goes through the same compression and CDN checks as send_wechat_file.
       sendFile: async (to, file) => {
         const bound = currentAccount;
@@ -441,6 +580,8 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
         });
       },
     });
+    // The listener's stop: also ends a download under way (inbound.ts, audit B4).
+    abort = new AbortController();
     router = new InboundRouter({
       config,
       account,
@@ -448,6 +589,7 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
       pending,
       sendText,
       hostSpeech: () => hostSpeech(ctx),
+      signal: abort.signal,
     });
     // A voice message WeChat sends without its transcript is transcribed on
     // this machine (voice.ts); have the helper compiled before the first one.
@@ -455,12 +597,24 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
     // Where voice stands, once DSH's other plugins have had a moment to start.
     setTimeout(() => { void logVoiceSetup({ ctx, config }); }, 8000).unref?.();
 
-    abort = new AbortController();
     const signal = abort.signal;
+    wechatLink.starting();
+    const polledBridge = bridge;
     monitorTask = runMonitor({
       account,
       signal,
       onMessage: (msg) => router!.handle(msg),
+      // A lone 「停」 or an answer does not wait behind their photo still downloading (G4 review).
+      atOnce: (msg, ahead) => router!.handleAtOnce(msg, ahead),
+      // The pet's status bar, and the bridge: the first answer after a failed poll means the network is back (audit B2).
+      onPoll: (result) => {
+        wechatLink.poll(result);
+        try {
+          polledBridge.notePoll(result);
+        } catch (err) {
+          logger.warn(`notePoll: ${String(err).slice(0, 160)}`);
+        }
+      },
       onStop: (reason) => {
         logger.warn(`monitor stopped: ${reason}`);
         void stopMonitor(reason);
@@ -470,6 +624,13 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
       logger.error(`monitor crashed: ${String(err)}`);
       void stopMonitor(`monitor crashed: ${String(err)}`);
     });
+    publishAddress();
+    // This DSH runs the bot now (it may have just taken it over from another one): its other work is done here too.
+    try {
+      onBotHere();
+    } catch (err) {
+      logger.warn(`startMonitor: could not take the bot's other work on: ${String(err).slice(0, 200)}`);
+    }
     // 可选服务只能这样拿:回调只在真有这些服务的组合里触发,不会变成硬依赖。
     const boundBridge = bridge;
     if (boundBridge) {
@@ -512,13 +673,24 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
    * polling with no bridge or router, so every message was lost until DSH
    * restarted. (The old bridge has to release its tools before a new one
    * registers the same names, so the two cannot overlap either.)
+   *
+   * The cross-process lock goes back once the stop is done, unless the caller
+   * restarts the listener in place (`keepLock`): another DSH waiting for the bot
+   * must not slip in between.
    */
-  const stopMonitor = (reason: string): Promise<void> => {
-    if (stopping !== null) return stopping;
-    if (!monitorTask) return Promise.resolve();
+  const stopMonitor = (reason: string, opts: { keepLock?: boolean } = {}): Promise<void> => {
+    const done = (): void => {
+      if (opts.keepLock !== true) releaseLock();
+    };
+    if (stopping !== null) return stopping.finally(done);
+    if (!monitorTask) {
+      done();
+      return Promise.resolve();
+    }
     const task = monitorTask;
     stopping = (async () => {
       logger.info(`stopMonitor: ${reason}`);
+      wechatLink.down("stopped");
       abort.abort();
       // Nothing answers on WeChat from here on: a turn waiting on an approval or a question would
       // keep the bridge's dispose, and this stop, waiting for ever.
@@ -537,11 +709,24 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
         router = null;
         currentAccount = null;
         pending.reopen();
+        if (lockBeat !== undefined) clearInterval(lockBeat);
+        lockBeat = undefined;
+        removeMcpAddress(monitorLock.instance);
       }
     })().finally(() => {
       stopping = null;
     });
-    return stopping;
+    return stopping.finally(done);
+  };
+
+  /** Give the cross-process lock back, unless a listener runs here again (a restart in place took it on). */
+  const releaseLock = (): void => {
+    if (monitorTask !== null || stopping !== null) return;
+    try {
+      monitorLock.release();
+    } catch {
+      // the next holder takes a stale lock over anyway
+    }
   };
 
   // Approval questions for WeChat sessions arrive in WeChat.
@@ -573,7 +758,8 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
   const watcher: StateWatcher = watchAccountStore(() => {
     const ids = listIndexedWeixinAccountIds();
     if (ids.length === 0) {
-      void stopMonitor("account removed (logout)");
+      const loggedOut = (): void => wechatLink.down("no-account");
+      void stopMonitor("account removed (logout)").then(loggedOut, loggedOut);
     } else if (stopping !== null) {
       // A stop under way (a switch flipped): start once it is done, or a fresh login is dropped.
       void stopping.then(() => { if (!monitorTask && !superseded) startMonitor(); });
@@ -584,26 +770,41 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
 
   // One live instance per process. If the host reloaded us without disposing
   // the previous instance, retire it first, then start our own monitor.
+  let releaseInbox: () => void = () => {};
+  let releaseBar: () => void = () => {};
   const claim = claimInstance(async (reason) => {
     superseded = true;
     logger.warn(`clawbot instance: ${reason}; stopping this older one (the host did not dispose it)`);
+    releaseInbox();
+    releaseBar();
     watcher.close();
     codexPeer.close();
     await stopMonitor(reason);
+    // A wait for another DSH's lock ends with it (superseded alone already keeps it from starting).
+    if (lockRetry !== undefined) clearTimeout(lockRetry);
   });
   // Make the effective working directory visible. Without a configured `cwd` the
   // session records the host process's directory, which is not something the
   // settings show (an Electron host lands in its own profile directory), and a
   // typo in `cwd` used to be accepted silently.
-  const effectiveCwd = config.cwd ?? process.cwd();
+  const effectiveCwd = config.cwd ?? defaultSessionCwd();
   if (config.cwd !== undefined && !fs.existsSync(config.cwd)) {
     logger.warn(`cwd: ${config.cwd} does not exist; the session will record it anyway`);
   }
   logger.info(
-    `cwd: ${effectiveCwd} (${config.cwd === undefined ? "host process directory, cwd not configured" : "from config"})`,
+    `cwd: ${effectiveCwd} (${config.cwd !== undefined
+      ? "from config"
+      : effectiveCwd === process.cwd()
+        ? "host process directory, cwd not configured"
+        : "home folder: the host runs inside the DSH folder, cwd not configured"})`,
   );
   logger.info(`clawbot instance #${claim.id} active`);
 
+  // The chat ledger, the 微信 Bot page's routes and the desktop pets (pet-route.ts startPetBridge):
+  // the ledger and the page on every install, the pet apps only through 「桌宠连接」. One hub per
+  // process; this instance takes the owner, the delivery tap (every WeChat message in and out,
+  // delivery-tap.ts) and the routes over from any older one, and its turn events count only
+  // while it is the current instance. Nothing in it may stop the WeChat bot.
   // A task's turn that ends without a report is reported anyway (tasks.ts), only by the current instance.
   (ctx.on as unknown as (name: string, cb: (session: { id: unknown }, event: { type: string; data?: unknown }) => void) => unknown)(
     "session/event",
@@ -616,16 +817,147 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
       }
     },
   );
+
+  // The tools the conversations nobody watches do not get (tool-fence.ts): the WeChat session, the
+  // task conversations and the subagents either starts, each fenced as its agent comes (agent/created,
+  // before its queued input) and the live ones now. Only the current instance.
+  try {
+    installToolFences(ctx, {
+      wechatSession: () => config.sessionId,
+      isTaskSession: (id) => taskTable().isTaskSession(id),
+      isCurrent: () => claim.isCurrent(),
+    });
+  } catch (err) {
+    logger.warn(`tool fence: not installed: ${String(err).slice(0, 200)}`);
+  }
+
+  // The 微信 Bot page's chat view in the DSH web UI (chat-route.ts): a page for a signed-in browser,
+  // talking to the bot over the pet's routes. Built in: 「桌宠连接」 does not matter to it.
+  try {
+    registerChatRoutes(ctx);
+  } catch (err) {
+    logger.warn(`chat: the chat page routes did not register: ${String(err).slice(0, 200)}`);
+  }
+  let releasePet: () => void = () => {};
+  try {
+    const pet = startPetBridge(ctx, {
+      config,
+      owner: () => currentAccount?.userId,
+      running: () => ctx.agents.get(SessionId(config.sessionId))?.status === "running",
+      isCurrent: () => claim.isCurrent(),
+      deliver: async (text, extra) => (superseded || bridge === null ? undefined : bridge.deliverDesktop(text, extra)),
+    });
+    petSwitched = pet.switched;
+    releasePet = pet.release;
+  } catch (err) {
+    logger.warn(`pet: could not start the desktop pet; the WeChat bot is unaffected: ${String((err as Error).message ?? err).slice(0, 200)}`);
+  }
+
+  // The pet's status bar (pet-bar.ts): the next plain reminder, the WeChat link, the model. One per
+  // process like the hub; this instance takes it over. Nothing in it may stop the WeChat bot.
+  /**
+   * The model the bar shows when the listener has not put one on the agent yet (no bridge, or before
+   * installSelection): the plugin's own pin, else the web default, which is what the bridge will take
+   * (bridge.ts desiredSelection). Once it has one, the bar shows that (bridge.selectedModel).
+   */
+  const barModel = (): { provider: string; model: string } => {
+    if (config.model !== undefined) return { provider: config.provider ?? "deepseek-official", model: config.model };
+    try {
+      const service = ctx.get("agentDefaultModel") as unknown as
+        { currentSelection?(): { provider?: unknown; model?: unknown } | undefined } | undefined;
+      const selection = service?.currentSelection?.();
+      if (typeof selection?.provider === "string" && typeof selection.model === "string") {
+        return { provider: selection.provider, model: selection.model };
+      }
+    } catch {
+      // No default-model service on this host.
+    }
+    return { provider: "", model: "" };
+  };
+  try {
+    const bar = startPetBar({
+      sessionId: () => config.sessionId,
+      schedule: () => hostSchedule,
+      model: () => bridge?.selectedModel() ?? barModel(),
+      isCurrent: () => claim.isCurrent(),
+    });
+    wechatLink = bar.link;
+    barChanged = bar.changed;
+    releaseBar = bar.release;
+    // The instance before this one may have held the bar until now.
+    void claim.ready.then(() => {
+      if (claim.isCurrent()) bar.changed(true);
+    });
+  } catch (err) {
+    logger.warn(`pet bar: could not start; the WeChat bot is unaffected: ${String((err as Error).message ?? err).slice(0, 200)}`);
+  }
+
+  // The inbox's rounds (inbox.ts), only while this is the current instance in the DSH that runs the bot.
+  // Nothing in it may stop the bot.
+  try {
+    // Only in the DSH that runs the bot: with two DSH on one computer both would do every job.
+    const inbox = startInbox(ctx, { config, report: taskDeps, isCurrent: () => claim.isCurrent() && botElsewhere() === undefined });
+    inboxSwitched = inbox.switched;
+    releaseInbox = inbox.release;
+    // The instance before this one may have held the timer until now.
+    void claim.ready.then(() => {
+      if (claim.isCurrent()) inbox.switched();
+    });
+  } catch (err) {
+    logger.warn(`inbox: could not start; the WeChat bot is unaffected: ${String((err as Error).message ?? err).slice(0, 200)}`);
+  }
+
+  // Codex runs that were going when DSH stopped (detached, so still going or ended meanwhile), watched
+  // by the DSH that runs the bot; the other one takes them on if it takes the bot over (onBotHere).
+  // Runs this process started itself report through their exit already (tasks.ts resumeCodexTasks).
+  const resumeCodex = (): void => {
+    if (!claim.isCurrent() || botElsewhere() !== undefined) return;
+    try {
+      resumeCodexTasks(taskTable(), 5000, { here: () => botElsewhere() === undefined });
+    } catch (err) {
+      logger.warn(`tasks: could not look at the Codex runs: ${String(err).slice(0, 200)}`);
+    }
+  };
+  onBotHere = () => {
+    if (!claim.isCurrent()) return;
+    inboxSwitched();
+    resumeCodex();
+  };
+  void claim.ready.then(resumeCodex);
+  // A run the other DSH starts later (dispatched from its own session): the DSH that runs the bot takes
+  // it on within a minute, since the other one leaves its end to this one (finishCodexRun). Each run is
+  // watched once per process, so looking again costs a read of the table.
+  const codexLook = setInterval(() => {
+    if (superseded) {
+      clearInterval(codexLook);
+      return;
+    }
+    resumeCodex();
+  }, 60_000);
+  codexLook.unref?.();
+
   if (config.autoStart) {
     void claim.ready.then(() => {
       if (claim.isCurrent()) startMonitor();
     });
+  } else {
+    wechatLink.down("off");
   }
 
   return async () => {
     logger.info(`plugin unload: stopping clawbot (instance #${claim.id})`);
     superseded = true;
+    // A running listener shows as stopped while the bar is still this instance's: stopMonitor below
+    // comes after it is let go, and nothing rebuilds the bar after that.
+    if (monitorTask) wechatLink.down("stopped");
+    releaseBar();
     claim.release();
+    // The pet's tap and hub, only while they are still this instance's (a newer one may hold them already).
+    releasePet();
+    releaseInbox();
+    // No more waiting on another DSH's lock, and clawbot-mcp is no longer pointed here.
+    if (lockRetry !== undefined) clearTimeout(lockRetry);
+    removeMcpAddress(monitorLock.instance);
     watcher.close();
     codexPeer.close();
     await stopMonitor("plugin unload");

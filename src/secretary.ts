@@ -19,12 +19,15 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import type { Context } from "@deepseek-ai/cordis";
 
 import { resolveStateDir } from "./ilink/storage/state-dir.js";
 import { logger } from "./ilink/util/logger.js";
 import { ensureMemoryFile, memoryFilePath } from "./memory.js";
+import { renameSyncRetry } from "./fs-retry.js";
+import { PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from "./state.js";
 
 export const SECRETARY_HEADING = "## 全天候秘书";
 /**
@@ -99,10 +102,10 @@ function readMemory(): string {
 
 function writeMemory(text: string): void {
   const p = memoryFilePath();
-  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.mkdirSync(path.dirname(p), { recursive: true, mode: PRIVATE_DIR_MODE });
   const tmp = `${p}.tmp`;
-  fs.writeFileSync(tmp, text, "utf-8");
-  fs.renameSync(tmp, p);
+  fs.writeFileSync(tmp, text, { encoding: "utf-8", mode: PRIVATE_FILE_MODE });
+  renameSyncRetry(tmp, p);
 }
 
 /** Every such section's [start, end) line range: its heading up to the next heading. */
@@ -194,20 +197,43 @@ export const MEMORY_OPEN_PATH = "/plugins/clawbot/memory/open";
 /** Opens a file with the desktop's own app. */
 export type Opener = (file: string) => Promise<void>;
 
-/** macOS: the app set for .md files, else the text editor; Linux: xdg-open; Windows: start. */
+/** macOS: the app set for .md files, else the text editor; Linux: xdg-open; Windows: Explorer. */
 export const openOnDesktop: Opener = (file) =>
   new Promise((resolve, reject) => {
-    const run = (cmd: string, args: string[], fallback?: () => void): void => {
+    const run = (cmd: string, args: string[], fallback?: () => void, okCodes: readonly number[] = [0]): void => {
       execFile(cmd, args, { timeout: 10_000 }, (err) => {
-        if (err === null) resolve();
+        if (err === null || okCodes.includes((err as { code?: unknown }).code as number)) resolve();
         else if (fallback !== undefined) fallback();
         else reject(err);
       });
     };
     if (process.platform === "darwin") run("open", [file], () => run("open", ["-t", file]));
-    else if (process.platform === "win32") run("cmd", ["/c", "start", "", file]);
+    // The running Explorer opens it with the app set for .md files: no cmd.exe
+    // re-reading the path, and the editor does not inherit this process's
+    // environment (DSH Desktop's ELECTRON_RUN_AS_NODE would start an
+    // Electron-based editor as plain Node). It exits 1 after handing over.
+    else if (process.platform === "win32") run("explorer.exe", [explorerTarget(file)], undefined, [0, 1]);
     else run("xdg-open", [file]);
   });
+
+/**
+ * A path as Explorer receives it intact, the way DSH's own opener encodes it
+ * (dsh-native-command explorerTarget): a file URL with commas and equals signs
+ * escaped, because Explorer splits its command line at both, and non-ASCII
+ * letters left literal, because it rejects them percent-encoded.
+ */
+export function explorerTarget(windowsPath: string): string {
+  return pathToFileURL(windowsPath).href
+    .replace(/(?:%[89A-F][0-9A-F])+/gi, (escaped) => {
+      try {
+        return decodeURIComponent(escaped);
+      } catch {
+        return escaped;
+      }
+    })
+    .replace(/,/g, "%2C")
+    .replace(/=/g, "%3D");
+}
 
 /** Whether a Host header names this machine: 127.x, localhost, [::1] — the same fence DSH keeps around /api. */
 function loopbackHost(host: string | undefined): boolean {

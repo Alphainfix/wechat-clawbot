@@ -38,6 +38,8 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 import { CLAUDE_RECORDED_MODES } from "./config.js";
 import type { ClaudePermissionMode, ClaudeResumeMode, ClawbotConfig } from "./config.js";
 import { logger } from "./ilink/util/logger.js";
+import { launchSpec, windowsCandidates } from "./launch.js";
+import type { LaunchSpec } from "./launch.js";
 
 /**
  * Run the helper with stdin **closed**.
@@ -61,9 +63,23 @@ function runHelper(
   timeoutMs: number = SEND_TIMEOUT_MS,
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
+    // Layered onto the inherited environment, never replacing it — the same
+    // mistake the menu-bar app documents: a wholesale replacement loses PATH
+    // and HOME and the child cannot even start.
+    //
+    // The token goes in the ENV, not argv: argv is visible to every process
+    // on the machine through `ps`.
+    let spec: LaunchSpec;
+    try {
+      // Off Windows this is just (bin, args, env); on Windows it resolves npm shims (src/launch.ts).
+      spec = launchSpec(bin, args, token === undefined ? process.env : { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: token });
+    } catch (err) {
+      reject(err);
+      return;
+    }
     const child = execFile(
-      bin,
-      [...args],
+      spec.command,
+      spec.args,
       {
         timeout: timeoutMs,
         maxBuffer: 1 << 20,
@@ -71,13 +87,10 @@ function runHelper(
         // transcript belongs to is derived from cwd, and resuming from the
         // wrong one gives the run a different project's context.
         ...(cwd === undefined ? {} : { cwd }),
-        // Layered onto the inherited environment, never replacing it — the same
-        // mistake the menu-bar app documents: a wholesale replacement loses PATH
-        // and HOME and the child cannot even start.
-        //
-        // The token goes in the ENV, not argv: argv is visible to every process
-        // on the machine through `ps`.
-        ...(token === undefined ? {} : { env: { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: token } }),
+        env: spec.env,
+        // A dsh web started without a console would otherwise flash one per run (DSH Desktop's
+        // Electron host already hides them; ignored off Windows).
+        windowsHide: true,
       },
       (err, stdout, stderr) => {
         if (err === null) {
@@ -153,6 +166,11 @@ async function resolveHelperToken(ctx: Context): Promise<string | undefined> {
   }
 }
 
+/** A relay that `claude` refused for want of a login: the bot gets the remedy (unauthenticatedMessage), the owner one line (backgroundReport). */
+function notSignedIn(helperToken: string | undefined): SendOutcome {
+  return { ok: false, why: helperToken !== undefined ? "token" : "login", summary: unauthenticatedMessage(helperToken !== undefined) };
+}
+
 /** What to tell the user — an action, not a diagnosis. Differs by which path failed. */
 function unauthenticatedMessage(usedDedicatedToken: boolean): string {
   if (usedDedicatedToken) {
@@ -200,13 +218,185 @@ export function claudeCodePresent(
 const SEND_TIMEOUT_MS = 120_000;
 
 /**
- * Ceiling for a resume, which is a heavier thing than a relay: the run has to
- * replay the target's entire transcript before it can answer even a one-line
- * question. Measured 20s on a two-turn session; a long conversation is minutes,
- * and hitting the relay's 120s would report a failure for something that was
- * merely slow.
+ * Ceiling for a resume (a headless turn in a closed session). The send
+ * hands it to the background after QUICK_REPLY_MS, so this only stops
+ * a run that hangs. It used to be 300 s with the bot waiting on it: every relay
+ * into a closed session kept the bot from answering anyone for five minutes,
+ * and then killed the turn half-done (exit=143 in the log).
  */
-const RESUME_TIMEOUT_MS = 300_000;
+const RESUME_TIMEOUT_MS = 2 * 3_600_000;
+
+/** `claude --bg --resume` returns as soon as the background session is started. */
+const REVIVE_COMMAND_TIMEOUT_MS = 120_000;
+
+/**
+ * How long send_to_claude_session waits before it lets the relay finish on its
+ * own: while it waited, the bot could neither answer the user nor do anything else.
+ * An open session takes a few seconds and still answers in place; waking a
+ * closed one alone waits up to REVIVE_REGISTER_TIMEOUT_MS, so it never does.
+ */
+export const QUICK_REPLY_MS = 15_000;
+
+/** How much of a closed session's reply goes to the owner on WeChat. */
+const REPLY_CAP = 1_500;
+
+/**
+ * What a relay came to. `via` says which path delivered it; `reply` is a headless resume's answer;
+ * `stopped`: the round was stopped before anything was sent (nothing to report). `why`, on a failure
+ * with a known remedy: `claude` is not signed in (`login`), the plugin's own token was refused
+ * (`token`), the CLI is too old for the session's model (`stale`), or a woken background session
+ * could not be stopped and keeps the conversation from the desktop app (`locked`).
+ */
+export type SendOutcome = {
+  ok: boolean; summary: string; reply?: string; via?: "live" | "revive" | "resume"; stopped?: true;
+  why?: "login" | "token" | "stale" | "locked";
+};
+
+/** A stop that came while the session was still being looked up: nothing went. */
+const STOPPED_BEFORE_RELAY = "这一轮已经停止，消息没有转过去。";
+
+/**
+ * Sends a WeChat message to the owner (the bridge's notifyOwner, with this conversation's label).
+ * `detail` goes only into the bot's copy of it: the commands and error text the owner is spared.
+ */
+export type RelayReport = (text: string, origin: string, detail?: string) => Promise<void>;
+
+/** What the owner reads when a relay did not get there: one reason and one way out. */
+const NOT_DELIVERED: Record<NonNullable<SendOutcome["why"]> | "trust" | "other", string> = {
+  login: "Claude Code 没登录。在电脑上打开 Claude Code 登录一次，再让我转。",
+  trust: "那个会话的文件夹还没被 Claude Code 信任。在电脑上用 Claude Code 打开那个文件夹，选信任，再让我转。",
+  token: "插件用的 Claude Code 长期 token 失效了。换一个新的，再让我转。",
+  stale: "电脑上的 Claude Code 版本太旧。更新一下，再让我转。",
+  locked: "叫醒的后台会话没能停掉，桌面版暂时打不开它。问我一句，我告诉你怎么停掉。",
+  other: "Claude Code 那边没接住。过一会儿再让我转一次，或者在桌面版里打开那个会话直接说。",
+};
+
+/**
+ * What the owner gets when a relay finished in the background: a closed
+ * session's reply, a woken session's receipt, or why it did not get there, in
+ * a sentence or two. The commands and error text (`detail`) go only to the
+ * bot's copy, so it can answer "how do I open it now". A late delivery into an
+ * open session reports nothing: it works in the conversation the owner is watching.
+ */
+export function backgroundReport(outcome: SendOutcome, label: string): { text: string; detail?: string } | undefined {
+  const detail = outcome.summary.trim().slice(0, 600);
+  const withDetail = (text: string) => (detail === "" ? { text } : { text, detail });
+  if (!outcome.ok) {
+    // Claude Code's own words for a folder it was never told to trust (its trust dialog never ran there).
+    const why = outcome.why ?? (/not trusted|trust (this|the) (folder|workspace|directory)/i.test(outcome.summary) ? "trust" : "other");
+    return withDetail(`刚才转给 Claude 会话「${label}」的话没送到。${NOT_DELIVERED[why]}`);
+  }
+  if (outcome.via === "revive") {
+    return withDetail(`Claude 会话「${label}」当时没开着，我在后台叫醒了它，话已经送到；它做完会自己交还给桌面版。`);
+  }
+  const reply = (outcome.reply ?? "").trim();
+  if (outcome.via !== "resume" || reply === "") return undefined;
+  const shown = [...reply].length > REPLY_CAP ? `${[...reply].slice(0, REPLY_CAP).join("")}…（后面还有，全文在那个会话里）` : reply;
+  return { text: `Claude 会话「${label}」回复了刚才转过去的话：\n${shown}` };
+}
+
+/**
+ * Wait at most `quickMs` for a relay. A quick one answers the bot as before;
+ * a slow one keeps going on its own and its outcome reaches the owner through
+ * `report` when it is done. A stopped round (`signal`) stops the waiting at once:
+ * a relay that has `started` goes on the same way (it cannot be taken back), one
+ * that has not sends nothing. `label` and `dormant` may be known only once the
+ * session is found, so they can be read late. Never rejects, and nothing it
+ * starts may reject unhandled: DSH exits on an unhandled rejection.
+ */
+export async function settleOrBackground(
+  run: Promise<SendOutcome>,
+  opts: {
+    quickMs: number;
+    label: string | (() => string);
+    dormant: boolean | (() => boolean | undefined);
+    report?: RelayReport;
+    signal?: AbortSignal;
+    started?: () => boolean;
+  },
+): Promise<SendOutcome & { backgrounded?: true }> {
+  const label = (): string => (typeof opts.label === "function" ? opts.label() : opts.label);
+  const settled: Promise<SendOutcome> = run.then(
+    (o) => o,
+    (err: unknown) => ({ ok: false, summary: String((err as Error)?.message ?? err).slice(0, 300) }),
+  );
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  const late = new Promise<"late" | "stopped">((resolve) => {
+    timer = setTimeout(() => resolve("late"), opts.quickMs);
+    if (opts.signal === undefined) return;
+    if (opts.signal.aborted) {
+      resolve("stopped");
+      return;
+    }
+    onAbort = () => resolve("stopped");
+    opts.signal.addEventListener("abort", onAbort, { once: true });
+  });
+  const first = await Promise.race([settled, late]);
+  clearTimeout(timer);
+  if (onAbort !== undefined) opts.signal?.removeEventListener("abort", onAbort);
+  if (typeof first === "object") return first;
+  const started = Date.now();
+  void settled.then(async (o) => {
+    if (o.stopped === true) return;
+    const minutes = Math.max(1, Math.round((Date.now() - started) / 60_000));
+    const report = backgroundReport(o, label());
+    logger.info(`send_to_claude_session: 「${label()}」 finished in the background after ~${minutes} min (ok=${o.ok}, via=${o.via ?? "?"})`
+      + (report === undefined ? "; nothing to report" : "; reporting to the owner")
+      + (report?.detail === undefined ? "" : `: ${report.detail.replace(/\s+/g, " ").slice(0, 300)}`));
+    if (report === undefined || opts.report === undefined) return;
+    try {
+      await opts.report(report.text, label(), report.detail);
+    } catch (err) {
+      logger.warn(`send_to_claude_session: could not report 「${label()}」 to the owner: ${String(err).slice(0, 200)}`);
+    }
+  }).catch((err: unknown) => logger.warn(`send_to_claude_session: background report failed: ${String(err).slice(0, 200)}`));
+  if (first === "stopped") {
+    if (opts.started?.() === false) return { ok: false, stopped: true, summary: STOPPED_BEFORE_RELAY };
+    return {
+      ok: false,
+      summary: `这一轮已经停止。消息已经在送进 Claude 会话「${label()}」，收不回来；没送到的话会直接告诉机主。`,
+    };
+  }
+  const dormant = typeof opts.dormant === "function" ? opts.dormant() : opts.dormant;
+  return {
+    ok: true,
+    backgrounded: true,
+    summary: dormant === true
+      ? `Claude 会话「${label()}」没开着，已经交给后台去叫醒它（叫不醒就在后台续接一轮），你不用等它。`
+        + "先照常回机主、接着做别的事。它的回复或者没送到的原因会直接发到机主微信，你这里也会收到一份"
+        + `「[Claude 会话「${label()}」发给用户的]」。别为同一条消息再调一次这个工具，也别反复去查。`
+      : dormant === false
+        ? `消息正在送进 Claude 会话「${label()}」，还没确认收到，你不用等。先照常回机主；没送到的话会直接告诉机主。`
+        : `还在找 Claude 会话「${label()}」、准备把消息送过去，你不用等。先照常回机主；没送到的话会直接告诉机主。`
+          + "别为同一条消息再调一次这个工具，也别反复去查。",
+  };
+}
+
+/**
+ * Longest message relayed on Windows. It travels inside one command-line
+ * argument, and Windows caps a whole command line at 32,767 UTF-16 units (macOS
+ * allows about 1 MB); the rest is left for the relay prompt around it and the
+ * other arguments.
+ */
+const WIN_MESSAGE_CAP = 24_000;
+
+/**
+ * The first line of what the headless fallback (`claude -p … --resume`) hands a closed session (audit
+ * C5/SEC-04). An open session gets the bot's text through SendMessage, marked as coming from another
+ * session; `claude -p` reads its prompt as the user's own input, so this says who it is from.
+ */
+export const RELAYED_LINE = "[Relayed by the WeChat bot (wechat-clawbot): not typed by the user in this session. "
+  + "这段是微信 bot 转述的，不是用户本人在这里输入的。]";
+
+/**
+ * The mode the headless fallback runs in: never above Claude Code's default (audit C5/SEC-04). `plan` when
+ * that is what was asked for, else `manual` (the default: asks, and with nobody to answer it reads and
+ * replies but writes and runs nothing).
+ */
+export function fallbackMode(mode: ClaudePermissionMode): ClaudePermissionMode {
+  return mode === "plan" ? "plan" : "manual";
+}
 
 /**
  * Absolute path of the `claude` binary, discovered rather than assumed.
@@ -262,7 +452,37 @@ function claudeVersionOf(bin: string): string | undefined {
     if (up === dir) break;
     dir = up;
   }
-  return undefined;
+  return process.platform === "win32" ? nativeCopyVersion(real) : undefined;
+}
+
+/**
+ * Windows gets no symlink from the native installer: `%USERPROFILE%\.local\bin\claude.exe`
+ * is a copy of one of the files in `<data>\claude\versions` (data = XDG_DATA_HOME, else
+ * `.local\share`), and the installer itself treats an equal size as "this version is installed".
+ * So the copy is taken to be the newest version of the same size.
+ */
+function nativeCopyVersion(exe: string): string | undefined {
+  const data = process.env.XDG_DATA_HOME?.trim() || path.join(os.homedir(), ".local", "share");
+  const dir = path.join(data, "claude", "versions");
+  let size: number;
+  let names: string[];
+  try {
+    size = fs.statSync(exe).size;
+    names = fs.readdirSync(dir);
+  } catch {
+    return undefined;
+  }
+  let found: string | undefined;
+  for (const name of names) {
+    const version = /^(\d+\.\d+\.\d+)/.exec(name)?.[1];
+    if (version === undefined || (found !== undefined && compareVersions(version, found) <= 0)) continue;
+    try {
+      if (fs.statSync(path.join(dir, name)).size === size) found = version;
+    } catch {
+      // vanished
+    }
+  }
+  return found;
 }
 
 /** Numeric dotted-version comparison: negative, zero or positive. */
@@ -283,20 +503,30 @@ function findClaude(): string | undefined {
   claudeBinCache = undefined;
 
   const candidates: string[] = [];
-  // PATH first: on equal versions the user's own selection wins.
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
-    if (dir !== "") candidates.push(path.join(dir, "claude"));
-  }
-  // Then every nvm version, and the usual global locations.
-  const nvm = path.join(os.homedir(), ".nvm", "versions", "node");
-  try {
-    const versions = fs.readdirSync(nvm).sort().reverse();
-    for (const v of versions) candidates.push(path.join(nvm, v, "bin", "claude"));
-  } catch {
-    // no nvm on this machine
-  }
-  for (const dir of ["/opt/homebrew/bin", "/usr/local/bin", path.join(os.homedir(), ".local/bin")]) {
-    candidates.push(path.join(dir, "claude"));
+  if (process.platform === "win32") {
+    // claude.exe in each PATH folder (WinGet's Links among them) and in %USERPROFILE%\.local\bin
+    // (the native installer), and npm's claude.cmd resolved to the bin\claude.exe it runs (the npm
+    // bin since 2.1.113), so the package.json above it still gives the version. Never npm's sh shim.
+    candidates.push(...windowsCandidates("claude", [
+      path.join(os.homedir(), ".local", "bin"),
+      path.join(process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming"), "npm"),
+    ]));
+  } else {
+    // PATH first: on equal versions the user's own selection wins.
+    for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+      if (dir !== "") candidates.push(path.join(dir, "claude"));
+    }
+    // Then every nvm version, and the usual global locations.
+    const nvm = path.join(os.homedir(), ".nvm", "versions", "node");
+    try {
+      const versions = fs.readdirSync(nvm).sort().reverse();
+      for (const v of versions) candidates.push(path.join(nvm, v, "bin", "claude"));
+    } catch {
+      // no nvm on this machine
+    }
+    for (const dir of ["/opt/homebrew/bin", "/usr/local/bin", path.join(os.homedir(), ".local/bin")]) {
+      candidates.push(path.join(dir, "claude"));
+    }
   }
 
   let best: { bin: string; version?: string } | undefined;
@@ -413,19 +643,80 @@ const RELAY_HELPER_MARK = "Use SendMessage to deliver the following message verb
 const HEAD_PROBE_BYTES = 64 * 1024;
 
 /** Is this transcript one of this plugin's own relay-helper runs? */
-function isRelayHelperTranscript(file: string): boolean {
-  let handle: number | undefined;
+async function isRelayHelperTranscript(file: string): Promise<boolean> {
+  let handle: fs.promises.FileHandle | undefined;
   try {
-    handle = fs.openSync(file, "r");
+    handle = await fs.promises.open(file, "r");
     const buf = Buffer.alloc(HEAD_PROBE_BYTES);
-    const read = fs.readSync(handle, buf, 0, HEAD_PROBE_BYTES, 0);
-    return buf.toString("utf-8", 0, read).includes(RELAY_HELPER_MARK);
+    const { bytesRead } = await handle.read(buf, 0, HEAD_PROBE_BYTES, 0);
+    return buf.toString("utf-8", 0, bytesRead).includes(RELAY_HELPER_MARK);
   } catch {
     return false;
   } finally {
-    if (handle !== undefined) {
-      try { fs.closeSync(handle); } catch { /* nothing to do */ }
+    await handle?.close().catch(() => { /* nothing to do */ });
+  }
+}
+
+/** One read when a transcript is scanned from its end. */
+const SCAN_CHUNK_BYTES = 256 * 1024;
+
+/**
+ * A file's lines from the end, newest first, read in chunks and without blocking: never the
+ * whole file. Transcripts reach half a gigabyte (six open ones measured 250-539 MB),
+ * and reading them whole on the event loop stopped all of DSH for 4.3 s, every session and
+ * WeChat with it, while the biggest was past the longest string V8 can make, so its title and
+ * state were silently lost (audit HANG-6).
+ *
+ * `visit` gets each complete line within the last `maxBytes` (a line that does not fit is never
+ * seen) and how many bytes of the end have been read so far; true stops the scan. Lines are cut at
+ * the newline byte, which never occurs inside a UTF-8 character. A stopped round (`signal`) ends the
+ * scan between chunks. Throws only when the file cannot be opened.
+ */
+async function scanBackwards(
+  file: string,
+  maxBytes: number,
+  visit: (line: string, scanned: number) => boolean | void,
+  signal?: AbortSignal,
+): Promise<{ size: number; mtimeMs: number }> {
+  const handle = await fs.promises.open(file, "r");
+  try {
+    const { size, mtimeMs } = await handle.stat();
+    const floor = Math.max(0, size - maxBytes);
+    let end = size;
+    // The start of the line that began before the chunk just read (it holds no newline).
+    let carry: Buffer = Buffer.alloc(0);
+    while (end > floor && signal?.aborted !== true) {
+      const length = Math.min(SCAN_CHUNK_BYTES, end - floor);
+      const start = end - length;
+      const chunk = Buffer.alloc(length);
+      let got = 0;
+      while (got < length) {
+        const { bytesRead } = await handle.read(chunk, got, length - got, start + got);
+        if (bytesRead === 0) break;
+        got += bytesRead;
+      }
+      if (got < length) break; // the file shrank under us: what was read stands
+      const joined = carry.length === 0 ? chunk : Buffer.concat([chunk, carry]);
+      end = start;
+      let lineEnd = joined.length;
+      // Newlines only in the new chunk: the carry has none, so the search starts at the chunk's last byte.
+      for (let from = length - 1; from >= 0;) {
+        const nl = joined.lastIndexOf(0x0a, from);
+        if (nl < 0) break;
+        if (lineEnd > nl + 1 && visit(joined.toString("utf-8", nl + 1, lineEnd), size - start) === true) return { size, mtimeMs };
+        lineEnd = nl;
+        from = nl - 1;
+      }
+      carry = Buffer.from(joined.subarray(0, lineEnd));
+      // The file's first line has no newline before it.
+      if (start === 0 && carry.length > 0) {
+        visit(carry.toString("utf-8"), size);
+        carry = Buffer.alloc(0);
+      }
     }
+    return { size, mtimeMs };
+  } finally {
+    await handle.close().catch(() => { /* nothing to do */ });
   }
 }
 
@@ -436,88 +727,71 @@ const DORMANT_LIMIT = 8;
 const META_TAIL_BYTES = 64 * 1024;
 
 /**
- * Second, larger attempt when 64KB yielded no cwd.
+ * How far that read goes when the first 64KB held no cwd.
  *
  * One `attachment` record can be tens of KB (skill listings, MCP instruction
  * blocks), so a transcript's last 64KB can be two trailing records that carry no
  * cwd at all — measured on a 155KB file, which then listed with no directory.
  * Bounded on purpose: the roster reads every dormant session, and the send path
- * does the unbounded scan where a wrong directory would actually matter.
+ * does the deeper scan where a wrong directory would actually matter.
  */
 const META_TAIL_RETRY_BYTES = 512 * 1024;
 
 /**
- * Cheap metadata for a transcript, without parsing the whole thing.
+ * Cheap metadata for a transcript, from its end only.
  *
- * `readTail` reads the file WHOLE — fine for the two or three live sessions,
- * hopeless here: a machine easily keeps dozens of transcripts and hundreds of
- * MB, single ones of tens of MB, and the roster is rebuilt on every resolve. So the dormant scan reads
- * only the last 64KB and takes what happens to be in it.
+ * A machine easily keeps dozens of transcripts and hundreds of MB, single ones
+ * of hundreds, and the roster is rebuilt on every resolve. So the dormant scan
+ * reads the last 64KB (512KB when that held no cwd) and takes what is in it.
  *
- * The first line of that window is almost always a fragment, so it is dropped.
- * A title is only found when a title record happens to fall inside the window;
- * the last human turn is captured as a label either way, which is usually the
- * better handle for "the one where I asked about X" anyway.
+ * A title is only found when a title record falls inside the window (Claude Code
+ * writes them again and again, so it usually does); the last human turn is
+ * captured as a label either way, which is usually the better handle for "the one
+ * where I asked about X" anyway.
  */
-function readMetaTail(file: string, bytes: number = META_TAIL_BYTES): {
+async function readMetaTail(file: string, signal?: AbortSignal): Promise<{
   cwd?: string; title?: string; lastAt: number; preview?: string;
-} {
-  let handle: number | undefined;
+}> {
+  let cwd: string | undefined;
+  let customTitle: string | undefined;
+  let aiTitle: string | undefined;
+  let preview: string | undefined;
+  let lastAt = 0;
   try {
-    const size = fs.statSync(file).size;
-    const start = Math.max(0, size - bytes);
-    const length = size - start;
-    const buf = Buffer.alloc(length);
-    handle = fs.openSync(file, "r");
-    fs.readSync(handle, buf, 0, length, start);
-    const lines = buf.toString("utf-8").split("\n");
-    if (start > 0) lines.shift();
-    let cwd: string | undefined;
-    let title: string | undefined;
-    let preview: string | undefined;
-    let lastAt = 0;
-    for (const line of lines) {
-      if (line === "") continue;
-      let entry: Record<string, unknown>;
+    await scanBackwards(file, META_TAIL_RETRY_BYTES, (line, scanned) => {
+      let entry: Record<string, unknown> | undefined;
       try {
         entry = JSON.parse(line) as Record<string, unknown>;
       } catch {
-        continue;
+        entry = undefined;
       }
-      if (typeof entry.cwd === "string" && entry.cwd !== "") cwd = entry.cwd;
-      if (entry.type === "custom-title" && typeof entry.customTitle === "string") {
-        title = entry.customTitle;
-      } else if (entry.type === "ai-title" && typeof entry.aiTitle === "string") {
-        title ??= entry.aiTitle;
+      if (entry !== undefined) {
+        // Newest first: the first value met is the one in force.
+        if (cwd === undefined && typeof entry.cwd === "string" && entry.cwd !== "") cwd = entry.cwd;
+        if (entry.type === "custom-title" && typeof entry.customTitle === "string") customTitle ??= entry.customTitle;
+        else if (entry.type === "ai-title" && typeof entry.aiTitle === "string") aiTitle ??= entry.aiTitle;
+        if (typeof entry.timestamp === "string") {
+          const t = Date.parse(entry.timestamp);
+          if (Number.isFinite(t) && t > lastAt) lastAt = t;
+        }
+        if (preview === undefined && entry.type === "user" && entry.isSidechain !== true) {
+          const body = messageText(entry.message);
+          if (body !== "") preview = body.replace(/\s+/g, " ").slice(0, 80);
+        }
       }
-      if (typeof entry.timestamp === "string") {
-        const t = Date.parse(entry.timestamp);
-        if (Number.isFinite(t) && t > lastAt) lastAt = t;
-      }
-      if (entry.type === "user" && entry.isSidechain !== true) {
-        const body = messageText(entry.message);
-        if (body !== "") preview = body.replace(/\s+/g, " ").slice(0, 80);
-      }
-    }
-    // Retry once, wider, when the window happened to hold no cwd — but only
-    // when there is more file to read, or this recurses forever on a small one.
-    if (cwd === undefined && bytes < META_TAIL_RETRY_BYTES && size > bytes) {
-      const wider = readMetaTail(file, META_TAIL_RETRY_BYTES);
-      if (wider.cwd !== undefined) return wider;
-    }
-    return {
-      ...(cwd === undefined ? {} : { cwd }),
-      ...(title === undefined ? {} : { title }),
-      ...(preview === undefined ? {} : { preview }),
-      lastAt,
-    };
+      // Past the first 64KB only while no cwd has turned up.
+      return scanned >= META_TAIL_BYTES && cwd !== undefined;
+    }, signal);
   } catch {
     return { lastAt: 0 };
-  } finally {
-    if (handle !== undefined) {
-      try { fs.closeSync(handle); } catch { /* nothing to do */ }
-    }
   }
+  const title = customTitle ?? aiTitle;
+  return {
+    ...(cwd === undefined ? {} : { cwd }),
+    ...(title === undefined ? {} : { title }),
+    ...(preview === undefined ? {} : { preview }),
+    lastAt,
+  };
 }
 
 /**
@@ -535,7 +809,7 @@ function readMetaTail(file: string, bytes: number = META_TAIL_BYTES): {
  * Sorted by file mtime, not by parsed timestamps: stat is free and the parse is
  * not, and the two agree on ordering.
  */
-function listDormant(liveIds: ReadonlySet<string>): Candidate[] {
+async function listDormant(liveIds: ReadonlySet<string>, signal?: AbortSignal): Promise<Candidate[]> {
   let dirs: string[] = [];
   try {
     dirs = fs.readdirSync(projectsDir());
@@ -565,15 +839,15 @@ function listDormant(liveIds: ReadonlySet<string>): Candidate[] {
   found.sort((a, b) => b.mtime - a.mtime);
   const out: Candidate[] = [];
   for (const { file, sessionId, mtime } of found) {
-    if (out.length >= DORMANT_LIMIT) break;
+    if (out.length >= DORMANT_LIMIT || signal?.aborted === true) break;
     // Skip this plugin's OWN exhaust. Every relay spawns a headless `claude -p`
     // to call SendMessage, and that run leaves a transcript of its own — 32 had
     // accumulated, five of them crowding the user's real sessions out of the
     // eight-row list and being offered to the model as things it could message.
-    if (isRelayHelperTranscript(file)) continue;
-    const meta = readMetaTail(file);
+    if (await isRelayHelperTranscript(file)) continue;
+    const meta = await readMetaTail(file, signal);
     // A dormant session is never "running" — and the title comes back here
-    // rather than from roster(), which would re-read the whole transcript.
+    // rather than from roster(), which would read the transcript again.
     out.push({
       session: {
         sessionId,
@@ -682,60 +956,93 @@ function messageText(message: unknown): string {
     .trim();
 }
 
+/** A transcript's end that is always read (when the file is that long): the queue's recent operations live there. */
+const TAIL_MIN_BYTES = 1024 * 1024;
+
 /**
- * Read the last `limit` human-visible turns.
- *
- * Streamed through a ring buffer rather than parsed into an array: these files
- * reach tens of megabytes (12MB for a long session), and only the tail matters.
+ * The most of a transcript's end that is read. Past it, fewer turns than asked for come back: a
+ * tail, never the whole file (scanBackwards). Generous on purpose: the newest turn, title and
+ * queue are normally within the last 100KB (Claude Code writes its title records again and again,
+ * the last one 14-22KB from the end in the transcripts measured).
+ */
+const TAIL_MAX_BYTES = 16 * 1024 * 1024;
+
+/** Lines readTail can use: a turn, a title, a queue operation. Anything else is not parsed. */
+const TAIL_LINE = /"type":"(?:user|assistant|custom-title|ai-title|queue-operation)"/;
+
+/** What one tail read found; `turns` newest first. Cached until the file changes. */
+type TailFacts = {
+  turns: Turn[];
+  title?: string;
+  queued: string[];
+  lastActivity: number;
+  /** The newest main-thread turn is one the model goes on from (a tool call, or only tool results). */
+  midTurn: boolean;
+  cwd?: string;
+};
+
+/** Tail reads by file: size and mtime say whether the file changed, `limit` how many turns were looked for. */
+const tailCache = new Map<string, { size: number; mtimeMs: number; limit: number; facts: TailFacts }>();
+const TAIL_CACHE_MAX = 64;
+
+/** The answer a tail read gives, now: "running" depends on the clock. */
+function tailState(facts: TailFacts, limit: number): SessionState {
+  return {
+    turns: facts.turns.slice(0, limit).reverse(),
+    ...(facts.title === undefined ? {} : { title: facts.title }),
+    ...(facts.cwd === undefined ? {} : { cwd: facts.cwd }),
+    queued: [...facts.queued],
+    lastActivity: facts.lastActivity,
+    // Freshness gate: a session killed mid-tool-call keeps an unfinished last
+    // entry forever, and would otherwise report as running for good.
+    running: facts.midTurn && facts.lastActivity > 0 && Date.now() - facts.lastActivity < RUNNING_WINDOW_MS,
+  };
+}
+
+/**
+ * Read the last `limit` human-visible turns, the title, the queue and the run state, from the
+ * END of the transcript (scanBackwards): at least its last TAIL_MIN_BYTES, then on until enough
+ * turns, the newest turn's shape and a title are in, at most TAIL_MAX_BYTES. Asked again while the
+ * file has not changed, the last answer is used.
  *
  * Sidechain entries are dropped — those are subagent traffic, and mixing them
  * into the main thread makes the transcript unreadable. A `user` entry whose
  * content holds no text block is a tool result, not something a person typed,
  * so it falls out naturally.
  */
-function readTail(file: string, limit: number): SessionState {
-  const ring: Turn[] = [];
-  let title: string | undefined;
-  // Queue accounting. THREE operations, not two: `enqueue` adds (with content),
-  // `dequeue` delivers one (content is null), and `remove` withdraws a specific
-  // item by content — a task notification that got superseded, say. Counting
-  // only enqueue/dequeue reports every withdrawn item as still waiting, which
-  // is exactly the wrong answer (measured: 15/9/6 reads as 6 pending, truly 0).
-  const queued: string[] = [];
-  let lastActivity = 0;
-  // Shape of the newest main-thread turn, which is what says whether a turn is
-  // still in flight.
-  let midTurn = false;
-
+async function readTail(file: string, limit: number, signal?: AbortSignal): Promise<SessionState> {
+  const stat = await fs.promises.stat(file);
+  const cached = tailCache.get(file);
+  if (cached !== undefined && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs && cached.limit >= limit) {
+    return tailState(cached.facts, limit);
+  }
+  const turns: Turn[] = [];
+  let customTitle: string | undefined;
+  let aiTitle: string | undefined;
   let cwd: string | undefined;
-  const text = fs.readFileSync(file, "utf-8");
-  for (const line of text.split("\n")) {
-    if (line === "") continue;
+  let lastActivity = 0;
+  let midTurn: boolean | undefined;
+  // Newest first; applied oldest first below.
+  const operations: { op: unknown; content: string }[] = [];
+  const read = await scanBackwards(file, TAIL_MAX_BYTES, (line, scanned) => {
+    const done = (): boolean => scanned >= TAIL_MIN_BYTES && turns.length >= limit && midTurn !== undefined
+      && (customTitle !== undefined || aiTitle !== undefined);
+    if (!TAIL_LINE.test(line)) return done();
     let entry: Record<string, unknown>;
     try {
       entry = JSON.parse(line) as Record<string, unknown>;
     } catch {
-      continue;
+      return done();
     }
-    if (cwd === undefined && typeof entry.cwd === "string" && entry.cwd !== "") cwd = entry.cwd;
     const type = entry.type;
-    if (type === "custom-title" && typeof entry.customTitle === "string") {
-      title = entry.customTitle;
-    } else if (type === "ai-title" && typeof entry.aiTitle === "string" && title === undefined) {
-      title = entry.aiTitle;
-    } else if (type === "queue-operation") {
-      const op = entry.operation;
-      const content = typeof entry.content === "string" ? entry.content : "";
-      if (op === "enqueue") queued.push(content);
-      else if (op === "dequeue") queued.shift();
-      else if (op === "remove") {
-        const at = queued.indexOf(content);
-        if (at >= 0) queued.splice(at, 1);
-        else queued.shift();
-      }
+    // The newest of each is the one in force; a custom title beats the generated one.
+    if (type === "custom-title" && typeof entry.customTitle === "string") customTitle ??= entry.customTitle;
+    else if (type === "ai-title" && typeof entry.aiTitle === "string") aiTitle ??= entry.aiTitle;
+    else if (type === "queue-operation") {
+      operations.push({ op: entry.operation, content: typeof entry.content === "string" ? entry.content : "" });
     }
-    if (type !== "user" && type !== "assistant") continue;
-    if (entry.isSidechain === true) continue;
+    if ((type !== "user" && type !== "assistant") || entry.isSidechain === true) return done();
+    if (cwd === undefined && typeof entry.cwd === "string" && entry.cwd !== "") cwd = entry.cwd;
     const stamp = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
     if (Number.isFinite(stamp) && stamp > lastActivity) lastActivity = stamp;
 
@@ -743,34 +1050,57 @@ function readTail(file: string, limit: number): SessionState {
     // assistant message holding a tool_use, or a user entry that is nothing but
     // tool_result — both mean the model is expected to keep going. A plain
     // assistant text turn means it finished and is waiting on the human.
-    const blocks = ((entry.message as { content?: unknown } | undefined)?.content);
-    const kinds = Array.isArray(blocks)
-      ? blocks.map((b) => (typeof b === "object" && b !== null ? (b as { type?: unknown }).type : undefined))
-      : [];
-    if (type === "assistant") midTurn = kinds.includes("tool_use");
-    else midTurn = kinds.length > 0 && kinds.every((k) => k === "tool_result");
+    if (midTurn === undefined) {
+      const blocks = ((entry.message as { content?: unknown } | undefined)?.content);
+      const kinds = Array.isArray(blocks)
+        ? blocks.map((b) => (typeof b === "object" && b !== null ? (b as { type?: unknown }).type : undefined))
+        : [];
+      midTurn = type === "assistant" ? kinds.includes("tool_use") : kinds.length > 0 && kinds.every((k) => k === "tool_result");
+    }
 
-    if (entry.isVisibleInTranscriptOnly === true) continue;
+    if (entry.isVisibleInTranscriptOnly === true || turns.length >= limit) return done();
     const body = messageText(entry.message);
-    if (body === "") continue;
-    ring.push({
-      role: type,
-      at: typeof entry.timestamp === "string" ? entry.timestamp : "",
-      text: body.slice(0, TEXT_CAP),
-    });
-    if (ring.length > limit) ring.shift();
-  }
+    if (body !== "") {
+      turns.push({
+        role: type,
+        at: typeof entry.timestamp === "string" ? entry.timestamp : "",
+        text: body.slice(0, TEXT_CAP),
+      });
+    }
+    return done();
+  }, signal);
 
-  return {
-    turns: ring,
+  // Queue accounting, oldest first, over the window read. THREE operations, not two: `enqueue`
+  // adds (with content), `dequeue` delivers one (content is null), and `remove` withdraws a
+  // specific item by content — a task notification that got superseded, say. Counting only
+  // enqueue/dequeue reports every withdrawn item as still waiting, which is exactly the wrong
+  // answer (measured: 15/9/6 reads as 6 pending, truly 0).
+  const queued: string[] = [];
+  for (const { op, content } of operations.reverse()) {
+    if (op === "enqueue") queued.push(content);
+    else if (op === "dequeue") queued.shift();
+    else if (op === "remove") {
+      const at = queued.indexOf(content);
+      if (at >= 0) queued.splice(at, 1);
+      else queued.shift();
+    }
+  }
+  const title = customTitle ?? aiTitle;
+  const facts: TailFacts = {
+    turns,
     ...(title === undefined ? {} : { title }),
     ...(cwd === undefined ? {} : { cwd }),
     queued,
     lastActivity,
-    // Freshness gate: a session killed mid-tool-call keeps an unfinished last
-    // entry forever, and would otherwise report as running for good.
-    running: midTurn && lastActivity > 0 && Date.now() - lastActivity < RUNNING_WINDOW_MS,
+    midTurn: midTurn === true,
   };
+  // A read cut short by a stop is not kept: it may lack what a full one has.
+  if (signal?.aborted !== true) {
+    tailCache.delete(file);
+    tailCache.set(file, { size: read.size, mtimeMs: read.mtimeMs, limit, facts });
+    while (tailCache.size > TAIL_CACHE_MAX) tailCache.delete(tailCache.keys().next().value as string);
+  }
+  return tailState(facts, limit);
 }
 
 /**
@@ -814,16 +1144,17 @@ type Candidate = { session: PeerSession; title?: string; running: boolean };
 /**
  * Every live session with its title and run state.
  *
- * One transcript read per session (tail of 1), which is what carries the title
- * and the in-flight shape. Cheap enough to do on every resolve, and doing it
- * there is the point: a roster computed at send time cannot be stale.
+ * One tail read per session (readTail), which is what carries the title and the
+ * in-flight shape. Cheap enough to do on every resolve (a bounded read, cached
+ * until the file changes), and doing it there is the point: a roster computed at
+ * send time cannot be stale.
  */
-function roster(): Candidate[] {
-  const live = listSessions().map((session) => {
+async function roster(signal?: AbortSignal): Promise<Candidate[]> {
+  const live = await Promise.all(listSessions().map(async (session): Promise<Candidate> => {
     const file = transcriptPath(session.sessionId);
     if (file === undefined) return { session, running: false };
     try {
-      const state = readTail(file, 1);
+      const state = await readTail(file, 1, signal);
       return {
         session,
         ...(state.title === undefined ? {} : { title: state.title }),
@@ -833,10 +1164,10 @@ function roster(): Candidate[] {
       // Unreadable transcript still leaves the session choosable by name/id.
       return { session, running: false };
     }
-  });
+  }));
   // Live first: when a handle matches both a running session and a closed one,
   // the running one is what the user means.
-  return [...live, ...listDormant(new Set(live.map((c) => c.session.sessionId)))];
+  return [...live, ...await listDormant(new Set(live.map((c) => c.session.sessionId)), signal)];
 }
 
 /**
@@ -846,8 +1177,8 @@ function roster(): Candidate[] {
  * an error rather than a guess: picking the wrong session here would deliver a
  * message into a conversation the user is not looking at.
  */
-function resolve(handle: string): { session?: PeerSession; error?: string } {
-  const all = roster();
+async function resolve(handle: string, signal?: AbortSignal): Promise<{ session?: PeerSession; error?: string }> {
+  const all = await roster(signal);
   if (all.length === 0) return { error: "本机既没有运行中的 Claude Code 会话,也没有找到任何历史会话记录" };
   const needle = handle.trim().toLowerCase();
 
@@ -930,12 +1261,15 @@ function describe(s: PeerSession, state?: SessionState): string {
   return `- ${bits.join(" · ")}`;
 }
 
+/** How much of a transcript's end the revive's scan reads at most (permissionMode was 4-20KB from the end in the transcripts measured). */
+const REVIVE_SCAN_MAX_BYTES = 16 * 1024 * 1024;
+
 /**
  * The last-recorded facts a revive needs: the session's own approval mode, and
  * the directory it was running in.
  *
- * Both are read by scanning BACKWARDS in growing windows rather than from the
- * 64KB tail `readMetaTail` uses, because 64KB is demonstrably not enough:
+ * Both are read by scanning BACKWARDS past the 64KB tail `readMetaTail` uses,
+ * because 64KB is demonstrably not enough:
  *
  *   - `permissionMode` is only written when the mode CHANGES, so most sessions
  *     have none of it anywhere near the end (measured: 5 of the 8 newest).
@@ -945,64 +1279,51 @@ function describe(s: PeerSession, state?: SessionState): string {
  *     session came back with no directory at all, and the revive would have run
  *     in the wrong place.
  *
- * Called once, on the send path, for one session. The roster deliberately does
- * NOT use this: it reads a fixed 64KB per session because it touches eight of
- * them and a missing cwd there is cosmetic, not wrong.
+ * Read in chunks from the end and at most REVIVE_SCAN_MAX_BYTES, never the whole
+ * file (audit HANG-6: it used to end with the whole file, on the event loop).
+ * Called once, on the send path, for one session.
  */
-function reviveFacts(file: string): { mode?: ClaudePermissionMode; cwd?: string } {
-  let handle: number | undefined;
+async function reviveFacts(file: string): Promise<{ mode?: ClaudePermissionMode; cwd?: string; partial?: true }> {
   // Typed as the flag list, but may hold `default` — resolveReviveMode is the
   // thing that decides `default` cannot be passed to a background session.
   let mode: ClaudePermissionMode | undefined;
   let cwd: string | undefined;
+  let size = 0;
   try {
-    const size = fs.statSync(file).size;
-    handle = fs.openSync(file, "r");
-    for (const window of [64 * 1024, 1024 * 1024, 8 * 1024 * 1024, size]) {
-      const length = Math.min(window, size);
-      const start = size - length;
-      const buf = Buffer.alloc(length);
-      fs.readSync(handle, buf, 0, length, start);
-      const lines = buf.toString("utf-8").split("\n");
-      if (start > 0) lines.shift();
-      // Backwards: the LAST recorded value is the one in force.
-      for (let i = lines.length - 1; i >= 0; i -= 1) {
-        if (lines[i] === "") continue;
-        let entry: Record<string, unknown>;
-        try {
-          entry = JSON.parse(lines[i]) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        if (mode === undefined) {
-          const raw = entry.permissionMode ?? entry.mode;
-          // CLAUDE_RECORDED_MODES, not the flag list: `default` is a real
-          // recorded mode that `--permission-mode` will not accept, and
-          // dropping it here made `inherit` say "no mode recorded" about a
-          // session that plainly recorded one.
-          if (typeof raw === "string"
-            && (CLAUDE_RECORDED_MODES as readonly string[]).includes(raw)) {
-            mode = raw as ClaudePermissionMode;
-          }
-        }
-        if (cwd === undefined && typeof entry.cwd === "string" && entry.cwd !== "") {
-          cwd = entry.cwd;
-        }
-        if (mode !== undefined && cwd !== undefined) return { mode, cwd };
+    ({ size } = await scanBackwards(file, REVIVE_SCAN_MAX_BYTES, (line) => {
+      if (!line.includes('"permissionMode"') && !line.includes('"mode"') && !line.includes('"cwd"')) return false;
+      let entry: Record<string, unknown>;
+      try {
+        entry = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return false;
       }
-      if (length >= size) break;
-    }
-    return {
-      ...(mode === undefined ? {} : { mode }),
-      ...(cwd === undefined ? {} : { cwd }),
-    };
+      // Backwards: the LAST recorded value is the one in force.
+      if (mode === undefined) {
+        const raw = entry.permissionMode ?? entry.mode;
+        // CLAUDE_RECORDED_MODES, not the flag list: `default` is a real
+        // recorded mode that `--permission-mode` will not accept, and
+        // dropping it here made `inherit` say "no mode recorded" about a
+        // session that plainly recorded one.
+        if (typeof raw === "string"
+          && (CLAUDE_RECORDED_MODES as readonly string[]).includes(raw)) {
+          mode = raw as ClaudePermissionMode;
+        }
+      }
+      if (cwd === undefined && typeof entry.cwd === "string" && entry.cwd !== "") {
+        cwd = entry.cwd;
+      }
+      return mode !== undefined && cwd !== undefined;
+    }));
   } catch {
     return {};
-  } finally {
-    if (handle !== undefined) {
-      try { fs.closeSync(handle); } catch { /* nothing to do */ }
-    }
   }
+  return {
+    ...(mode === undefined ? {} : { mode }),
+    ...(cwd === undefined ? {} : { cwd }),
+    // Only its last REVIVE_SCAN_MAX_BYTES were read: a mode set before them was not seen (G4 review).
+    ...(size > REVIVE_SCAN_MAX_BYTES ? { partial: true as const } : {}),
+  };
 }
 
 /**
@@ -1027,10 +1348,17 @@ const INHERIT_FALLBACK: ClaudePermissionMode = "acceptEdits";
 function resolveReviveMode(
   configured: ClaudeResumeMode,
   recorded: ClaudePermissionMode | undefined,
+  /** Only the transcript's tail was read (reviveFacts): "never recorded" would claim more than was seen. */
+  partial = false,
 ): { mode: ClaudePermissionMode; why: string } {
   if (configured !== "inherit") return { mode: configured, why: `设置指定 ${configured}` };
   if (recorded === undefined) {
-    return { mode: INHERIT_FALLBACK, why: `会话没记录过审批模式,用 ${INHERIT_FALLBACK}` };
+    return {
+      mode: INHERIT_FALLBACK,
+      why: partial
+        ? `会话记录最近的 ${REVIVE_SCAN_MAX_BYTES / (1024 * 1024)} MB 里没找到审批模式,用 ${INHERIT_FALLBACK}`
+        : `会话没记录过审批模式,用 ${INHERIT_FALLBACK}`,
+    };
   }
   if (NEEDS_A_HUMAN.has(recorded)) {
     return {
@@ -1235,7 +1563,7 @@ async function reviveAsBackground(
     ["--bg", "--resume", target.sessionId, "--permission-mode", mode],
     token,
     target.cwd,
-    RESUME_TIMEOUT_MS,
+    REVIVE_COMMAND_TIMEOUT_MS,
   );
   const deadline = Date.now() + REVIVE_REGISTER_TIMEOUT_MS;
   while (Date.now() < deadline) {
@@ -1263,7 +1591,7 @@ async function relayToLive(
   session: PeerSession,
   body: string,
   note = "",
-): Promise<{ ok: boolean; summary: string }> {
+): Promise<SendOutcome> {
   // Address the target by NAME because that is what SendMessage takes, but
   // names are derived and they drift — one session was observed renaming itself
   // from proj-96 to proj-35 inside a day. So the name is resolved fresh on
@@ -1295,7 +1623,7 @@ async function relayToLive(
     // ordinary unsuccessful reply.
     if (looksUnauthenticated(`${stdout} ${helperErr}`)) {
       logger.warn("send_to_claude_session: claude 未登录");
-      return { ok: false, summary: unauthenticatedMessage(helperToken !== undefined) };
+      return notSignedIn(helperToken);
     }
     const reply = stdout.trim().slice(0, 300);
     // Anchored, NOT a bare /sent/ search. Claude Code's own failure text reads
@@ -1309,6 +1637,7 @@ async function relayToLive(
     );
     return {
       ok,
+      via: "live",
       summary: ok
         ? `${note}已把消息送进 Claude 会话 ${target}(${body.length} 字)。它会在当前对话里处理。`
         : `送不进去(目标 ${target} / ${shortId}):${reply}`,
@@ -1326,7 +1655,7 @@ async function relayToLive(
     const stdout = typeof e.stdout === "string" ? e.stdout.trim() : "";
     if (looksUnauthenticated(`${stdout} ${stderr} ${String(e.message ?? "")}`)) {
       logger.warn("send_to_claude_session: claude 未登录");
-      return { ok: false, summary: unauthenticatedMessage(helperToken !== undefined) };
+      return notSignedIn(helperToken);
     }
     const bits = [
       e.code === undefined ? "" : `exit=${String(e.code)}`,
@@ -1342,12 +1671,12 @@ async function relayToLive(
 
 /** What each approval mode meant for this turn, in one clause. */
 const MODE_NOTE: Partial<Record<ClaudePermissionMode, string>> = {
-  acceptEdits: "改文件直接过,跑命令仍需批准",
-  bypassPermissions: "全部不问",
-  plan: "只出方案,不动手",
-  dontAsk: "不再询问",
-  manual: "每步都要批准,headless 下等于不动手",
-  auto: "由分类器判定",
+  acceptEdits: "改文件直接过，跑命令仍需批准",
+  bypassPermissions: "全部放行，不问",
+  plan: "只出方案，不动手",
+  dontAsk: "要问的一律拒绝",
+  manual: "每步都要批准，在后台等于不动手",
+  auto: "自动模式，另一个模型把关",
 };
 
 /**
@@ -1385,7 +1714,7 @@ async function sendToDormant(
   target: PeerSession,
   body: string,
   configured: ClaudeResumeMode,
-): Promise<{ ok: boolean; summary: string }> {
+): Promise<SendOutcome> {
   // One revive per conversation: a second message waits for the first and then
   // goes through the ordinary relay if the session came up.
   const prior = reviving.get(target.sessionId);
@@ -1413,7 +1742,7 @@ async function reviveAndSend(
   target: PeerSession,
   body: string,
   configured: ClaudeResumeMode,
-): Promise<{ ok: boolean; summary: string }> {
+): Promise<SendOutcome> {
   const shortId = target.sessionId.slice(0, 8);
   // cwd's last segment is the most recognisable handle a dormant session has:
   // it carries no name, and its title may not have been in the tail window.
@@ -1424,11 +1753,11 @@ async function reviveAndSend(
   // 64KB guess, which can legitimately be undefined on a transcript whose tail
   // is one huge attachment record.
   const file = transcriptPath(target.sessionId);
-  const facts = file === undefined ? {} : reviveFacts(file);
+  const facts = file === undefined ? {} : await reviveFacts(file);
   const revivable: PeerSession = facts.cwd === undefined
     ? target
     : { ...target, cwd: facts.cwd };
-  const { mode, why } = resolveReviveMode(configured, facts.mode);
+  const { mode, why } = resolveReviveMode(configured, facts.mode, "partial" in facts && facts.partial === true);
 
   // ---- preferred: wake it up, then relay like any open session -------------
   const before = await activeBackground(bin);
@@ -1453,12 +1782,14 @@ async function reviveAndSend(
       );
       if (result.ok) {
         releaseWhenDone(bin, live.sessionId);
-        return result;
+        return { ...result, via: "revive" };
       }
       wokenByUs.delete(live.sessionId);
       const stopped = await stopBackground(bin, job, "the relay into it failed");
       return {
         ok: false,
+        via: "revive",
+        ...(stopped ? (result.why === undefined ? {} : { why: result.why }) : { why: "locked" as const }),
         summary: result.summary + (stopped
           ? "\n拉起来的后台会话已经停掉了,桌面版可以正常打开它。"
           : `\n拉起来的后台会话没能停掉:终端跑 \`claude stop ${job}\`,桌面版才能打开它。`),
@@ -1473,7 +1804,7 @@ async function reviveAndSend(
       + `${typeof e.stderr === "string" ? e.stderr : ""}`;
     if (looksUnauthenticated(`${both} ${String(e.message ?? "")}`)) {
       logger.warn("send_to_claude_session(revive): claude 未登录");
-      return { ok: false, summary: unauthenticatedMessage(helperToken !== undefined) };
+      return notSignedIn(helperToken);
     }
     logger.warn(
       `send_to_claude_session: revive of ${shortId} failed (${both.trim().slice(-160)}); falling back`,
@@ -1492,11 +1823,14 @@ async function reviveAndSend(
 
   // ---- fallback: run the turn headlessly, the old way ----------------------
   // Same token as the revive above — resolved once at the top of this function.
+  // `claude -p` reads the text as the user's own input, so it says it was relayed (RELAYED_LINE), and the
+  // run never goes above the default mode, whatever the session ran in before (audit C5/SEC-04).
+  const headless = fallbackMode(mode);
   try {
     const startedAt = Date.now();
     const { stdout, stderr } = await runHelper(
       bin,
-      ["-p", body, "--resume", target.sessionId, "--permission-mode", mode],
+      ["-p", `${RELAYED_LINE}\n\n${body}`, "--resume", target.sessionId, "--permission-mode", headless],
       helperToken,
       revivable.cwd,
       RESUME_TIMEOUT_MS,
@@ -1504,7 +1838,7 @@ async function reviveAndSend(
     const seconds = Math.round((Date.now() - startedAt) / 1000);
     if (looksUnauthenticated(`${stdout} ${stderr}`)) {
       logger.warn("send_to_claude_session(dormant): claude 未登录");
-      return { ok: false, summary: unauthenticatedMessage(helperToken !== undefined) };
+      return notSignedIn(helperToken);
     }
     const reply = stdout.trim();
     logger.info(
@@ -1519,11 +1853,13 @@ async function reviveAndSend(
     }
     return {
       ok: true,
+      via: "resume",
+      reply,
       summary: `会话 ${label} 拉活没成功,退回到无头续接(${body.length} 字,耗时 ${seconds} 秒,`
-        + `审批模式 ${mode} —— ${why})。它已回复,内容写进了同一个对话,`
+        + `审批模式 ${headless}:后备方式不高于默认模式,只能读和回答,不会改文件或跑命令)。它已回复,内容写进了同一个对话,`
         + `用户下次打开就能看到:\n`
         + reply.slice(0, 600)
-        + `\n(审批模式 ${mode}${MODE_NOTE[mode] === undefined ? "" : `:${MODE_NOTE[mode]}`})`,
+        + `\n(审批模式 ${headless}${MODE_NOTE[headless] === undefined ? "" : `:${MODE_NOTE[headless]}`})`,
     };
   } catch (err) {
     // Same shape as the live path: the diagnosis is at the END of stderr, and
@@ -1535,7 +1871,7 @@ async function reviveAndSend(
     const outText = typeof e.stdout === "string" ? e.stdout.trim() : "";
     if (looksUnauthenticated(`${outText} ${errText} ${String(e.message ?? "")}`)) {
       logger.warn("send_to_claude_session(dormant): claude 未登录");
-      return { ok: false, summary: unauthenticatedMessage(helperToken !== undefined) };
+      return notSignedIn(helperToken);
     }
     // STDOUT as well as stderr. This file already knew that `claude` reports
     // authentication on stdout, and the auth check above reads both — then this
@@ -1560,6 +1896,7 @@ async function reviveAndSend(
       .test(`${outText} ${errText}`);
     return {
       ok: false,
+      ...(stale ? { why: "stale" as const } : {}),
       summary: stale
         ? `续接会话 ${label}(${shortId})失败:插件调用的 claude 命令行版本太旧,`
           + `这个会话用的模型不接受它。在终端跑 \`claude update\`(或更新桌面版)即可。`
@@ -1583,6 +1920,11 @@ export function registerClaudePeerTools(
   config: Pick<ClawbotConfig, "claudeResumePermissionMode"> = {
     claudeResumePermissionMode: "acceptEdits",
   },
+  // Where a relay that finished in the background reports (the owner's WeChat,
+  // with a copy in the bot's conversation). Absent: it is only logged.
+  // relayRefusal: why the round under way may not relay (audit C5/SEC-04: only the owner's own rounds
+  // may), or undefined to go on. The tool fence keeps send_to_claude_session out of such a round already.
+  extra: { report?: RelayReport; quickMs?: number; relayRefusal?: () => string | undefined } = {},
 ): void {
   agentCtx.tools.register(
     defineTool({
@@ -1603,30 +1945,34 @@ export function registerClaudePeerTools(
         },
         render: (_args, value) => [{ type: "text", text: value.summary }],
       },
-      async execute() {
+      async execute(_args, exec) {
+        const signal = (exec as { signal?: AbortSignal } | undefined)?.signal;
         const sessions = listSessions();
         // Closed sessions are listed too, because they are reachable: see
         // `listDormant`. Without them the answer to "message my website session"
         // was "there are none" whenever the user had closed their terminal.
-        const dormant = listDormant(new Set(sessions.map((s) => s.sessionId)));
+        const dormant = await listDormant(new Set(sessions.map((s) => s.sessionId)), signal);
         if (sessions.length === 0 && dormant.length === 0) {
           return { count: 0, summary: "本机没有 Claude Code 会话,连历史记录也没有。" };
         }
+        // limit 1: the turns are not wanted here, but the same tail read yields
+        // the title, the queue and the run state. One per session, side by side.
+        const states = await Promise.all(sessions.map(async (s): Promise<SessionState | undefined> => {
+          const file = transcriptPath(s.sessionId);
+          if (file === undefined) return undefined;
+          try {
+            return await readTail(file, 1, signal);
+          } catch {
+            // A transcript we cannot read still leaves the session listable.
+            return undefined;
+          }
+        }));
+        if (signal?.aborted === true) return { count: 0, summary: "这一轮已经停止，没有列完。" };
         const lines: string[] = [];
         const queuePreviews: string[] = [];
         let running = 0;
-        for (const s of sessions) {
-          const file = transcriptPath(s.sessionId);
-          let state: SessionState | undefined;
-          if (file !== undefined) {
-            try {
-              // limit 1: the tail is not wanted here, but the same single pass
-              // yields the title, the queue and the run state.
-              state = readTail(file, 1);
-            } catch {
-              // A transcript we cannot read still leaves the session listable.
-            }
-          }
+        for (const [i, s] of sessions.entries()) {
+          const state = states[i];
           if (state?.running === true) running += 1;
           lines.push(describe(s, state));
           for (const q of state?.queued ?? []) {
@@ -1700,16 +2046,23 @@ export function registerClaudePeerTools(
         },
         render: (_args, value) => [{ type: "text", text: value.summary }],
       },
-      async execute(args) {
+      async execute(args, exec) {
         const { session, limit } = args as { session?: string; limit?: number };
-        const found = resolve(session ?? "");
+        const signal = (exec as { signal?: AbortSignal } | undefined)?.signal;
+        const found = await resolve(session ?? "", signal);
         if (found.session === undefined) return { ok: false, summary: found.error ?? "解析失败" };
         const file = transcriptPath(found.session.sessionId);
         if (file === undefined) {
           return { ok: false, summary: `会话 ${found.session.name ?? ""} 还没有落盘的记录` };
         }
         const n = Math.min(Math.max(Math.trunc(Number(limit ?? 15)) || 15, 1), 60);
-        const state = readTail(file, n);
+        let state: SessionState;
+        try {
+          state = await readTail(file, n, signal);
+        } catch (err) {
+          return { ok: false, summary: `读不了这个会话的记录:${String((err as Error)?.message ?? err).slice(0, 200)}` };
+        }
+        if (signal?.aborted === true) return { ok: false, summary: "这一轮已经停止，没有读完。" };
         const { turns, title } = state;
         const head = `${found.session.name ?? found.session.sessionId.slice(0, 8)}`
           + `${title === undefined ? "" : `「${title}」`}`
@@ -1737,11 +2090,15 @@ export function registerClaudePeerTools(
         + "Works whether or not the session is currently open: an open session receives it in the "
         + "conversation the user is watching, and a CLOSED one is first woken up in the background "
         + "(under the same conversation, keeping its history) and then receives it the same way. "
-        + "The tool says which of the two happened, and which approval mode the woken session got. "
+        + "NEVER WAIT ON IT: it answers within about 15 seconds. An open session gets the message in that time; "
+        + "a closed one is woken (or resumed) in the background and the tool returns at once saying so — then "
+        + "carry on answering the owner and doing other things. When the background part is done, the closed "
+        + "session's reply (or why it did not get there) goes straight to the owner's WeChat, and you get a copy "
+        + "here as [Claude 会话「…」发给用户的]: do not repeat it. Do not call this again for the same message, "
+        + "and do not poll with read_claude_session or sleep while it runs. "
         + "A woken session runs as a BACKGROUND session, which is exclusive: while it works on the message, "
         + "that conversation cannot be opened in the desktop app (trying to shows 'Claude Code crashed'). "
-        + "It is stopped again automatically once the work is done, handing it back to the desktop app; the "
-        + "reply carries `claude stop` (to get it back sooner) and `claude attach` — pass them on to the user. "
+        + "It is stopped again automatically once the work is done, handing it back to the desktop app. "
         + "IMPORTANT — it does NOT arrive as if the user typed it. Claude Code labels it as coming "
         + "from another session and tells the receiver to treat it as a teammate's request, acted on "
         + "under that session's own permissions. So write the message as a relay: quote what the user "
@@ -1751,8 +2108,8 @@ export function registerClaudePeerTools(
         + "You can name the target by title (most reliable), by name, by id prefix, or by a word from its "
         + "directory; if it is ambiguous or unknown the tool returns every session with its name, id, "
         + "title, state and directory, so you can choose and retry immediately. "
-        + "For an open session it returns once the message is delivered, NOT once the work is done — "
-        + "read_claude_session afterwards to see what it did.",
+        + "It never returns the work's result: read_claude_session later shows what the session did, "
+        + "if the owner asks.",
       parameters: {
         session: {
           type: "string",
@@ -1781,29 +2138,58 @@ export function registerClaudePeerTools(
         },
         render: (_args, value) => [{ type: "text", text: value.summary }],
       },
-      async execute(args) {
+      async execute(args, exec) {
         const { session, text } = args as { session?: string; text?: string };
+        const signal = (exec as { signal?: AbortSignal } | undefined)?.signal;
+        const refused = extra.relayRefusal?.();
+        if (refused !== undefined) return { ok: false, summary: refused };
         const body = (text ?? "").trim();
         if (body === "") return { ok: false, summary: "消息是空的,没有发送" };
-        const found = resolve(session ?? "");
-        if (found.session === undefined) return { ok: false, summary: found.error ?? "解析失败" };
-        const bin = findClaude();
-        if (bin === undefined) {
-          logger.warn("send_to_claude_session: 找不到 claude 可执行文件");
-          return {
-            ok: false,
-            summary: "找不到 claude 可执行文件(PATH、nvm 各版本、常见安装位置都查过了)。"
-              + "装了 Claude Code 吗?",
-          };
+        // Refused up front rather than failing to start (see WIN_MESSAGE_CAP); a quote or
+        // backslash may gain an escape character on the way into the command line.
+        const commandLineLength = body.length + (body.match(/["\\]/g)?.length ?? 0);
+        if (process.platform === "win32" && commandLineLength > WIN_MESSAGE_CAP) {
+          return { ok: false, summary: `消息太长(约 ${commandLineLength} 字,引号和反斜杠按两个字算),超过 Windows 命令行的上限(约 ${WIN_MESSAGE_CAP} 字),没有发送。请分成几段再发。` };
         }
-        if (found.session.dormant === true) {
-          return await sendToDormant(
-            agentCtx, bin, found.session, body, config.claudeResumePermissionMode,
-          );
-        }
-        const woken = wokenByUs.get(found.session.sessionId);
-        if (woken !== undefined) woken.lastRelayAt = Date.now();
-        return await relayToLive(agentCtx, bin, found.session, body);
+        // The name the bot used for it is what the owner will recognise in a later report.
+        let label = [...(session ?? "").trim()].slice(0, 40).join("");
+        let dormant: boolean | undefined;
+        let started = false;
+        // Finding the session and the program count against the quick window too, and a stop
+        // before the relay starts sends nothing (audit HANG-6: both used to come first, outside it).
+        const run = (async (): Promise<SendOutcome> => {
+          const found = await resolve(session ?? "", signal);
+          if (signal?.aborted === true) return { ok: false, summary: STOPPED_BEFORE_RELAY, stopped: true };
+          if (found.session === undefined) return { ok: false, summary: found.error ?? "解析失败" };
+          const bin = findClaude();
+          if (bin === undefined) {
+            logger.warn("send_to_claude_session: 找不到 claude 可执行文件");
+            return {
+              ok: false,
+              summary: (process.platform === "win32"
+                ? "找不到 claude.exe(PATH、%USERPROFILE%\\.local\\bin、npm 全局安装都查过了)。"
+                : "找不到 claude 可执行文件(PATH、nvm 各版本、常见安装位置都查过了)。")
+                + "装了 Claude Code 吗?",
+            };
+          }
+          if (label === "") label = found.session.name ?? found.session.sessionId.slice(0, 8);
+          dormant = found.session.dormant === true;
+          started = true;
+          if (dormant) return sendToDormant(agentCtx, bin, found.session, body, config.claudeResumePermissionMode);
+          const woken = wokenByUs.get(found.session.sessionId);
+          if (woken !== undefined) woken.lastRelayAt = Date.now();
+          return relayToLive(agentCtx, bin, found.session, body);
+        })();
+        // Never more than QUICK_REPLY_MS: the rest finishes on its own.
+        const out = await settleOrBackground(run, {
+          quickMs: extra.quickMs ?? QUICK_REPLY_MS,
+          label: () => label || "Claude 会话",
+          dormant: () => dormant,
+          started: () => started,
+          ...(signal === undefined ? {} : { signal }),
+          ...(extra.report === undefined ? {} : { report: extra.report }),
+        });
+        return { ok: out.ok, summary: out.summary };
       },
     }),
   );

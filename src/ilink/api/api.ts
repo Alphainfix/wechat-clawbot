@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfigBotAgent, loadConfigRouteTag } from "../auth/accounts.js";
 import { logger } from "../util/logger.js";
 import { redactBody, redactUrl } from "../util/redact.js";
+import { noteSent } from "../../delivery-tap.js";
 
 import type {
   BaseInfo,
@@ -369,8 +370,10 @@ export async function apiGetFetch(params: {
       headers: hdrs,
       ...(controller ? { signal: controller.signal } : {}),
     });
-    if (t !== undefined) clearTimeout(t);
+    // The time limit covers the body too: a server that sends its headers and then nothing
+    // held the request for Node's own ~300 s (audit HANG-5).
     const rawText = await res.text();
+    if (t !== undefined) clearTimeout(t);
     logger.debug(`${params.label} status=${res.status} raw=${redactBody(rawText)}`);
     if (!res.ok) {
       throw new Error(`${params.label} ${res.status}: ${rawText}`);
@@ -477,8 +480,10 @@ async function apiPostOnce(params: ApiPostParams): Promise<string> {
       body: params.body,
       ...(signal ? { signal } : {}),
     });
-    if (t !== undefined) clearTimeout(t);
+    // The time limit covers the body too (audit HANG-5): headers followed by silence held every
+    // send behind it, and the long poll, for Node's own ~300 s.
     const rawText = await res.text();
+    if (t !== undefined) clearTimeout(t);
     logger.debug(`${params.label} status=${res.status} raw=${redactBody(rawText)}`);
     if (!res.ok) {
       throw new Error(`${params.label} ${res.status}: ${rawText}`);
@@ -486,6 +491,12 @@ async function apiPostOnce(params: ApiPostParams): Promise<string> {
     return rawText;
   } catch (err) {
     if (t !== undefined) clearTimeout(t);
+    // Stopped from outside (the listener restarting for a switch, the plugin unloading): not a network
+    // failure, so no ERROR that reads like a timeout (client tests B3). Real timeouts and failures still log.
+    if (params.abortSignal?.aborted) {
+      logger.debug(`${params.label}: POST aborted (stopping)`);
+      throw err;
+    }
     const classified = classifyFetchError(err);
     logger.error(
       `${params.label}: POST fetch failed url=${redactUrl(url.toString())} timeoutMs=${params.timeoutMs ?? "none"} type=${classified.type} description=${classified.description}${classified.code ? ` code=${classified.code}` : ""} error=${String(err)}`,
@@ -495,6 +506,9 @@ async function apiPostOnce(params: ApiPostParams): Promise<string> {
     cleanup();
   }
 }
+
+/** Marks the empty response `getUpdates` makes up on a client-side timeout. */
+const LONG_POLL_TIMEOUT = Symbol.for("clawbot.getUpdates.client-timeout");
 
 /**
  * Long-poll getUpdates. Server should hold the request until new messages or timeout.
@@ -534,15 +548,27 @@ export async function getUpdates(
     // Long-poll timeout or external abort are both normal control-flow exits.
     // The monitor loop checks abortSignal after return and exits when needed.
     if (err instanceof Error && err.name === "AbortError") {
+      const empty: GetUpdatesResp = { ret: 0, msgs: [], get_updates_buf: params.get_updates_buf };
       if (params.abortSignal?.aborted) {
         logger.debug(`getUpdates: aborted by external signal`);
       } else {
         logger.debug(`getUpdates: client-side timeout after ${timeout}ms, returning empty response`);
+        // Same response as before; the hidden marker only lets the monitor tell
+        // "iLink never answered" apart from "iLink answered with nothing new".
+        Object.defineProperty(empty, LONG_POLL_TIMEOUT, { value: true, enumerable: false });
       }
-      return { ret: 0, msgs: [], get_updates_buf: params.get_updates_buf };
+      return empty;
     }
     throw err;
   }
+}
+
+/**
+ * True for the empty response `getUpdates` makes up when iLink did not answer
+ * within the client timeout (not for an external abort, not for a real reply).
+ */
+export function isLongPollTimeout(resp: GetUpdatesResp): boolean {
+  return (resp as unknown as Record<symbol, unknown>)[LONG_POLL_TIMEOUT] === true;
 }
 
 /** Get a pre-signed CDN upload URL for a file. */
@@ -617,6 +643,9 @@ export async function sendMessage(
   if (resp.ret && resp.ret !== 0) {
     throw new Error(describeSendMessageFailure(resp, params.body));
   }
+  // Delivered. Every outbound message, text or media, passes this one point,
+  // so the chat ledger records it here (delivery-tap.ts) and no path can skip it.
+  noteSent(params.body);
   return { messageId: resp.message_id };
 }
 

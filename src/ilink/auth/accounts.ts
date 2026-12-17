@@ -11,6 +11,7 @@ import path from "node:path";
 
 import { resolveStateDir } from "../storage/state-dir.js";
 import { logger } from "../util/logger.js";
+import { renameSyncRetry } from "../../fs-retry.js";
 
 export const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 export const CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
@@ -97,7 +98,7 @@ export function saveWeixinAccount(
   update: { token?: string; baseUrl?: string; userId?: string },
 ): void {
   const dir = resolveAccountsDir();
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   const existing = loadWeixinAccount(accountId) ?? {};
 
@@ -116,8 +117,8 @@ export function saveWeixinAccount(
 
   const filePath = resolveAccountPath(accountId);
   const tmpPath = `${filePath}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
-  fs.renameSync(tmpPath, filePath);
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: "utf-8", mode: 0o600 });
+  renameSyncRetry(tmpPath, filePath);
   try {
     fs.chmodSync(filePath, 0o600);
   } catch {

@@ -5,10 +5,13 @@
  * (see `cordis.patch.yml` and the profile's own patch layer). Every field has
  * a safe default, so the row can be as small as `{ autoStart: true }`.
  */
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import Schema from "@deepseek-ai/schemastery";
 
+import { resolveDshHome } from "./ilink/storage/state-dir.js";
 import type { LogLevel } from "./ilink/util/logger.js";
 
 /**
@@ -48,7 +51,9 @@ export interface ClawbotConfig {
   /**
    * Sender allowlist (WeChat user ids). When empty, only the user who scanned
    * the QR code at login (`account.userId`) may send messages; every other
-   * sender is ignored.
+   * sender is ignored. A round answering anyone on it other than the owner is
+   * chat only (no commands, files, file sending or relays), and permission
+   * requests always go to the owner (audit C5).
    */
   allowFrom: string[];
 
@@ -58,7 +63,7 @@ export interface ClawbotConfig {
    */
   sessionId: string;
 
-  /** Working directory for a freshly created session (defaults to `process.cwd()`). */
+  /** Working directory for a freshly created session (defaults to `defaultSessionCwd()`). */
   cwd?: string;
 
   /**
@@ -70,8 +75,10 @@ export interface ClawbotConfig {
   forwardQuestions: boolean;
 
   /**
-   * How long (ms) an approval question waits for a WeChat answer before
-   * failing closed. `0` (default) waits indefinitely.
+   * How long (ms) an approval question waits for the owner's answer; when it
+   * runs out the request counts as rejected (audit C7). Default 10 minutes;
+   * `0` waits indefinitely. A round nobody is chatting in (a reminder, a
+   * 「任务」) never waits: the owner is told it waits for them.
    */
   approvalTimeoutMs: number;
 
@@ -157,9 +164,10 @@ export interface ClawbotConfig {
    * its transcript (see `src/voice.ts`). WeChat usually sends the text along
    * and nothing here runs. When it does not, the audio is turned into text by
    * DSH's own speech recognition when the owner has it switched on (any
-   * platform), else by the system's on-device speech models on a Mac with
-   * macOS 26 or later: the audio stays on the machine and macOS asks for no
-   * permission. On by default — off, such a message gets a one-line reply
+   * platform; a recognizer on this machine unless the owner picked a cloud one
+   * in DSH themselves), else by the system's on-device speech models on a Mac
+   * with macOS 26 or later: the audio stays on the machine and macOS asks for
+   * no permission. On by default — off, such a message gets a one-line reply
    * saying the bot cannot hear it. Hot: read per message.
    */
   voiceTranscribe: boolean;
@@ -175,6 +183,29 @@ export interface ClawbotConfig {
   mcpBridge: boolean;
 
   /**
+   * 「桌宠连接」: whether desktop pet apps may connect (pet-route.ts), off by
+   * default. On, `<state>/pet-token` is made and a pet that shows it reads the
+   * owner's chat with the bot and talks to it; off, the pet apps get 403 and
+   * their open streams end. Nothing else follows it: the 微信 Bot page, the chat
+   * ledger it reads, send_desktop_text and its prompt rule are built in. Hot,
+   * and no listener restart: no tool or rule changes with it.
+   */
+  petBridge: boolean;
+
+  /**
+   * The desktop pet's search by meaning (pet-search.ts): an OpenAI-compatible
+   * embeddings model, the endpoint's base URL (`<base>/embeddings`), and the
+   * NAME of its key in the host's credential store (`~/.dsh/.credentials.yaml`
+   * refs) — never the key itself. Off unless all three are set; the search by
+   * words needs none of them. Hot: read on every search.
+   */
+  petSearchModel: string;
+  petSearchBaseURL: string;
+  petSearchKeyRef: string;
+  /** Which API that endpoint speaks: OpenAI-compatible `/embeddings`, or Gemini's own (which also embeds photos). */
+  petSearchApi: "openai" | "gemini";
+
+  /**
    * The model a task's conversation runs on (dispatch_task, tasks.ts): a
    * provider and model id as the web UI lists them, and an optional reasoning
    * effort. Set on that conversation only. Both empty: the web UI's default
@@ -185,7 +216,29 @@ export interface ClawbotConfig {
   taskEffort: string;
   /** dispatch_task(agent: codex): the Codex model and effort; empty = Codex's own settings (~/.codex/config.toml). */
   taskCodexModel: string;
+  /** What the 微信 Bot page's chat view calls the bot (empty: 小bot). */
+  chatName: string;
   taskCodexEffort: string;
+
+  /**
+   * The inbox (inbox.ts, inbox-route.ts): other apps hand the bot jobs —
+   * AlphainO when a comment @-mentions it — at `/plugins/clawbot/inbox`
+   * (Bearer `<state>/inbox-token`); they are worked on at the next round, one
+   * task per group, and the results go back where each job asked. Off by
+   * default: the route answers 403, no token is made, no timer runs. Hot: read
+   * per request and per round.
+   */
+  inbox: boolean;
+  /** The name the inbox answers to (`agent` in a job) and signs its comment replies with (Orbit's login rule). */
+  inboxName: string;
+  /** Vaults (absolute folders on this computer) the inbox may write comment replies into; others are refused. */
+  inboxVaults: string[];
+  /** Minutes between rounds (on the clock: 60 = on the hour). */
+  inboxEvery: number;
+  /** Groups worked on at once. */
+  inboxParallel: number;
+  /** Groups started per round at most; the rest wait for the next. */
+  inboxPerRound: number;
 
   /**
    * Codex peer tools for the WeChat bot (list/read/relay/progress). Off by
@@ -291,13 +344,40 @@ export interface ClawbotConfig {
   claudeResumePermissionMode: ClaudeResumeMode;
 }
 
+/**
+ * Where a session starts when `cwd` is not configured: the host's working
+ * directory, unless that lies inside the DSH home. DSH Desktop runs the host
+ * from its profile folder, and a session there would work among DSH's own
+ * files, so it starts in the user's home folder instead.
+ */
+export function defaultSessionCwd(): string {
+  const cwd = process.cwd();
+  // Compared as real paths, so a link on either side (macOS /var, a Windows
+  // junction) cannot hide that one is inside the other.
+  const real = (p: string): string => {
+    try {
+      return fs.realpathSync.native(p);
+    } catch {
+      return p;
+    }
+  };
+  const rel = path.relative(real(resolveDshHome()), real(cwd));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel)) ? os.homedir() : cwd;
+}
+
+/**
+ * Codex's control socket is an AF_UNIX socket, which Node can only open off
+ * Windows (there `net` reaches named pipes alone), so Windows starts its own.
+ */
+const DEFAULT_CODEX_TRANSPORT: ClawbotConfig["codexTransport"] = process.platform === "win32" ? "stdio" : "socket";
+
 export const DEFAULT_CONFIG: ClawbotConfig = {
   autoStart: true,
   allowFrom: [],
   sessionId: "wechat-main",
   cwd: undefined,
   forwardQuestions: false,
-  approvalTimeoutMs: 0,
+  approvalTimeoutMs: 600_000,
   botAgent: "DSH-ClawBot/0.1.0 (wechat-clawbot)",
   apiBaseUrl: "https://ilinkai.weixin.qq.com",
   logLevel: "info",
@@ -314,13 +394,25 @@ export const DEFAULT_CONFIG: ClawbotConfig = {
   voiceTranscribe: true,
   voiceLanguage: "zh-CN",
   mcpBridge: true,
+  petBridge: false,
+  petSearchModel: "",
+  petSearchBaseURL: "",
+  petSearchKeyRef: "",
+  petSearchApi: "openai",
   taskProvider: "",
   taskModel: "",
   taskEffort: "",
   taskCodexModel: "",
+  chatName: "",
   taskCodexEffort: "",
+  inbox: false,
+  inboxName: "clawbot",
+  inboxVaults: [],
+  inboxEvery: 60,
+  inboxParallel: 2,
+  inboxPerRound: 10,
   codexPeer: false,
-  codexTransport: "socket",
+  codexTransport: DEFAULT_CODEX_TRANSPORT,
   claudePeer: true,
   macCalendar: false,
   macCalendarName: "",
@@ -337,6 +429,12 @@ export const DEFAULT_CONFIG: ClawbotConfig = {
 function asStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.filter((v): v is string => typeof v === "string" && v.length > 0);
+}
+
+/** A whole number within [min, max]; anything else falls back. */
+function boundedInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(value)));
 }
 
 /** Merge a raw (possibly partial) row config over the defaults. */
@@ -415,14 +513,27 @@ export function normalizeConfig(raw?: Partial<ClawbotConfig> | Record<string, un
     voiceLanguage: normalizeVoiceLanguage(r.voiceLanguage),
     mcpBridge:
       typeof r.mcpBridge === "boolean" ? r.mcpBridge : DEFAULT_CONFIG.mcpBridge,
+    petBridge:
+      typeof r.petBridge === "boolean" ? r.petBridge : DEFAULT_CONFIG.petBridge,
+    petSearchModel: typeof r.petSearchModel === "string" ? r.petSearchModel.trim() : DEFAULT_CONFIG.petSearchModel,
+    petSearchBaseURL: typeof r.petSearchBaseURL === "string" ? r.petSearchBaseURL.trim() : DEFAULT_CONFIG.petSearchBaseURL,
+    petSearchKeyRef: typeof r.petSearchKeyRef === "string" ? r.petSearchKeyRef.trim() : DEFAULT_CONFIG.petSearchKeyRef,
+    petSearchApi: r.petSearchApi === "gemini" ? "gemini" : "openai",
     taskProvider: typeof r.taskProvider === "string" ? r.taskProvider.trim() : DEFAULT_CONFIG.taskProvider,
     taskModel: typeof r.taskModel === "string" ? r.taskModel.trim() : DEFAULT_CONFIG.taskModel,
     taskEffort: typeof r.taskEffort === "string" ? r.taskEffort.trim() : DEFAULT_CONFIG.taskEffort,
     taskCodexModel: typeof r.taskCodexModel === "string" ? r.taskCodexModel.trim() : DEFAULT_CONFIG.taskCodexModel,
+    chatName: typeof r.chatName === "string" ? r.chatName.trim() : DEFAULT_CONFIG.chatName,
     taskCodexEffort: typeof r.taskCodexEffort === "string" ? r.taskCodexEffort.trim() : DEFAULT_CONFIG.taskCodexEffort,
+    inbox: typeof r.inbox === "boolean" ? r.inbox : DEFAULT_CONFIG.inbox,
+    inboxName: typeof r.inboxName === "string" && r.inboxName.trim() !== "" ? r.inboxName.trim() : DEFAULT_CONFIG.inboxName,
+    inboxVaults: asStringArray(r.inboxVaults),
+    inboxEvery: boundedInt(r.inboxEvery, 5, 1440, DEFAULT_CONFIG.inboxEvery),
+    inboxParallel: boundedInt(r.inboxParallel, 1, 5, DEFAULT_CONFIG.inboxParallel),
+    inboxPerRound: boundedInt(r.inboxPerRound, 1, 50, DEFAULT_CONFIG.inboxPerRound),
     codexPeer:
       typeof r.codexPeer === "boolean" ? r.codexPeer : DEFAULT_CONFIG.codexPeer,
-    codexTransport: r.codexTransport === "stdio" ? "stdio" : "socket",
+    codexTransport: r.codexTransport === "stdio" || r.codexTransport === "socket" ? r.codexTransport : DEFAULT_CONFIG.codexTransport,
     claudePeer:
       typeof r.claudePeer === "boolean" ? r.claudePeer : DEFAULT_CONFIG.claudePeer,
     macCalendar:
@@ -481,7 +592,8 @@ export const BaseConfig = Schema.object({
     .description("思考等级(部分网关带工具时只接受 off;DeepSeek 可用 high 等)。留空 = 用该模型的默认"),
   allowFrom: Schema.array(Schema.string())
     .default([])
-    .description("允许给 bot 发消息的微信用户 id。留空 = 只有扫码登录的本人能用"),
+    .description("允许给 bot 发消息的微信用户 id。留空 = 只有扫码登录的本人能用。白名单里的人和你共用同一个对话：模型看得到这个对话里你之前的聊天，已经叫它别说出去，但不能保证。"
+      + "他们那一轮只能聊天：不能跑命令、读写文件、发文件、转给别的会话，看不到你的长期记忆，说的话也不会记进去；要权限的事只问你本人"),
   attachImages: Schema.boolean()
     .default(true)
     .description("模型支持时,把图片直接附给它看(快)。关掉则退回让它用视觉工具读路径(慢,约多 40 秒),仅用于对比排查"),
@@ -522,7 +634,8 @@ export const BaseConfig = Schema.object({
       "语音没带文字时在本机转写(默认开):微信一般会把语音转成文字一起发来,这时什么都不做。"
       + "哪次没带文字,就在这台电脑上转成文字:先用 DSH 自带的「语音输入」(在「插件」里打开,各平台都能用),"
       + "它没开时 Mac(macOS 26 及以上)用系统自带的听写模型。"
-      + "语音不出这台电脑,也不用授权。关掉则这种语音只回一句「听不了」。",
+      + "只用这台电脑上的识别,语音不出这台电脑,也不用授权;你在 DSH 的「语音输入」里自己选了云端识别的,照你的选:"
+      + "语音会上传到那边转文字,要花钱,费用记在你自己的账上。关掉则这种语音只回一句「听不了」。",
     ),
   voiceLanguage: Schema.string()
     .default("zh-CN")
@@ -530,6 +643,21 @@ export const BaseConfig = Schema.object({
   mcpBridge: Schema.boolean()
     .default(true)
     .description("开放 MCP 桥(/plugins/clawbot/mcp/*):让 Claude Code / Codex 列出/读取/驱动 DSH 会话,并通过 bot 给你发微信。只监听本机,而且每个请求都要 token"),
+  petBridge: Schema.boolean()
+    .default(false)
+    .description("桌宠连接:让电脑上的桌宠 App 连上小bot(默认关)。打开后桌宠能读你和 bot 的聊天记录、看 bot 是不是在想、直接给 bot 发消息(/plugins/clawbot/pet/*,每个请求都要 pet-token)。「微信 Bot」页是内置的,不用开它;它用的那份聊天记录存在这台电脑上,不管这里开没开"),
+  petSearchModel: Schema.string()
+    .default("")
+    .description("按意思搜聊天记录用的嵌入模型(OpenAI 兼容的 /embeddings,比如 OpenAI 的 text-embedding-3-large、阿里云百炼的 text-embedding-v4)。和下面两项都填了才开;按字搜不需要"),
+  petSearchBaseURL: Schema.string()
+    .default("")
+    .description("那个嵌入接口的地址(请求发到 <地址>/embeddings;阿里云百炼是 https://dashscope.aliyuncs.com/compatible-mode/v1)"),
+  petSearchKeyRef: Schema.string()
+    .default("")
+    .description("那个接口的 key 在 ~/.dsh/.credentials.yaml 里的名字(refs 下面的键名,比如 OPENAI_API_KEY);只填名字,不填 key 本身"),
+  petSearchApi: Schema.union(["openai", "gemini"] as const)
+    .default("openai")
+    .description("那个接口的格式:openai = OpenAI 兼容的 /embeddings;gemini = Gemini 自己的 batchEmbedContents(多模态模型还能按意思搜照片)"),
   taskProvider: Schema.string()
     .default("")
     .description("派活(dispatch_task)开出来的会话用哪个模型:provider(网页模型列表里的那个名字)。和 taskModel 都空着就用网页的默认模型;只给那个会话选,不改默认"),
@@ -539,12 +667,33 @@ export const BaseConfig = Schema.object({
   taskEffort: Schema.string()
     .default("")
     .description("派活的会话的思考档位(可空,空着用模型自己的默认)"),
+  chatName: Schema.string()
+    .default("")
+    .description("网页左边「微信 Bot」的纯聊天里怎么称呼 bot(比如它的名字)。空着叫「小bot」"),
   taskCodexModel: Schema.string()
     .default("")
     .description("派给 Codex 的活(dispatch_task 选 codex)用哪个模型。空着用 Codex 自己的设置(~/.codex/config.toml)"),
   taskCodexEffort: Schema.string()
     .default("")
     .description("派给 Codex 的活的思考档位(low / medium / high / xhigh)。空着用 Codex 自己的设置"),
+  inbox: Schema.boolean()
+    .default(false)
+    .description("收件箱:让别的 app 给 bot 投活(/plugins/clawbot/inbox,每个请求都要 inbox-token),比如 AlphainO 的评论里 @ 了 bot。投进来的排队,每一轮开会话去做,结果写回评论或者发给你。默认关;关着时接口回 403、不生成令牌、不跑定时"),
+  inboxName: Schema.string()
+    .default("clawbot")
+    .description("收件箱认的名字:投活时写的 agent 要和它一样;写回评论时也用它署名(小写字母、数字和 -)"),
+  inboxVaults: Schema.array(Schema.string())
+    .default([])
+    .description("允许写回评论的 Obsidian 库(这台电脑上的文件夹,绝对路径)。不在这里的库,投进来的活会被拒"),
+  inboxEvery: Schema.number()
+    .default(60)
+    .description("收件箱隔多少分钟处理一轮(按整点算,60 = 每小时整点);队列空就什么都不做"),
+  inboxParallel: Schema.number()
+    .default(2)
+    .description("收件箱同时最多做几组"),
+  inboxPerRound: Schema.number()
+    .default(10)
+    .description("收件箱每一轮最多开几组,多的留到下一轮"),
   codexPeer: Schema.boolean()
     .default(false)
     .description("【改动会重启微信监听】让微信 bot 查看 Codex 项目/会话、转发消息和查询进度(默认关)。关着时这几个工具不发给模型,不占 token"),
@@ -552,8 +701,8 @@ export const BaseConfig = Schema.object({
     .default(true)
     .description("【改动会重启微信监听】让微信 bot 查看 Claude Code 会话、读取与转发消息。开着时,这台电脑上有 Claude Code 才注册这三个工具(没有就不发给模型、不占 token);关掉就一直不注册"),
   codexTransport: Schema.union(["socket", "stdio"] as const)
-    .default("socket")
-    .description("【改动会重启微信监听】socket 通过 WebSocket 连接共享 Codex App Server;stdio 启动独立后台服务,只能在明确允许续聊后执行历史任务"),
+    .default(DEFAULT_CODEX_TRANSPORT)
+    .description("【改动会重启微信监听】socket 通过 WebSocket 连接共享 Codex App Server;stdio 启动独立后台服务,只能在明确允许续聊后执行历史任务。Windows 上默认 stdio(那边 Codex 的 socket 从 DSH 里连不上)"),
   codexBinary: Schema.string()
     .description("【改动会重启微信监听】Codex CLI 路径,留空自动查找"),
   macCalendar: Schema.boolean()
@@ -572,7 +721,7 @@ export const BaseConfig = Schema.object({
     .description("日历提醒提前几分钟(0 = 开始时)"),
   macCalendarAsk: Schema.boolean()
     .default(true)
-    .description("bot 往专用日历以外的日历里加、改、删日程前,先在微信里问你,回「好」才动(默认开)。关掉就直接改;只读和订阅的日历本来就改不了,会通知其他参与者的改动仍会先问"),
+    .description("bot 往专用日历以外的日历里加、改、删日程前,先在微信里问你,回「好」才动(默认开)。关掉就直接改;只读和订阅的日历本来就改不了,会通知其他参与者的改动和发邀请仍会先问,要回「同意」才算"),
   secretary: Schema.boolean()
     .default(false)
     .description("全天候秘书的规则(要 macCalendar 也开着):打开时把一套排日程、定闹钟的规则写进长期记忆 memory.md 的「## 全天候秘书」一节,可以自己改;关掉时移出记忆并留一份副本,再打开原样放回。设置卡片上和 macCalendar 是同一个开关"),
@@ -597,9 +746,9 @@ export const BaseConfig = Schema.object({
     .min(0)
     .description("发文件超过这个字节数才先发一条「正在发送」预告。0 = 每个文件都预告"),
   approvalTimeoutMs: Schema.number()
-    .default(0)
+    .default(600_000)
     .min(0)
-    .description("审批类问题等待微信回答的超时(毫秒)。0 = 一直等"),
+    .description("权限请求等你回答多久(毫秒),到点按拒绝处理。默认 10 分钟;0 = 一直等。提醒和「任务」那一轮没人在聊,不等,直接告诉你回来再说"),
   logLevel: Schema.union(["debug", "info", "warn", "error"] as const)
     .default("info")
     .description("协议层日志级别"),
@@ -616,10 +765,11 @@ export const BaseConfig = Schema.object({
   claudeResumePermissionMode: Schema.union(CLAUDE_RESUME_MODES)
     .default("inherit")
     .description(
-      "关掉的 Claude 会话被拉活时用哪种审批模式。"
-      + "inherit(默认)= 沿用那个会话自己记录过的模式(即原工作区的权限);"
-      + "要人盯着批的模式(default/manual/plan)在后台没人可批,会退回 acceptEdits 并在回复里说明。"
-      + "也可以直接钉一个:acceptEdits = 改文件直接过、跑命令仍要批;bypassPermissions = 全部不问",
+      "没开着的 Claude 会话在后台打开时用哪种审批模式。"
+      + "inherit（默认）= 沿用那个会话自己记录过的模式（即原来那个文件夹的权限）；"
+      + "要人盯着批的几种（default、manual、plan）在后台没人批，会改成 acceptEdits，并在回复里说明。"
+      + "也可以直接定一个：acceptEdits = 改文件直接过、跑命令仍要批；bypassPermissions = 全部放行、不问；"
+      + "dontAsk = 要问的一律拒绝；auto = 另一个模型把关",
     ),
 
   autoStart: Schema.boolean()
@@ -674,12 +824,28 @@ export const HOT_FIELDS = new Set<keyof ClawbotConfig>([
   "voiceLanguage",
   "stripEmoji",
   "mcpBridge",
+  // Read per request by the desktop pet's routes (pet-route.ts).
+  "petBridge",
+  // Read on every search (pet-search.ts).
+  "petSearchModel",
+  "petSearchBaseURL",
+  "petSearchKeyRef",
+  "petSearchApi",
   // Read at each dispatch (tasks.ts).
   "taskProvider",
   "taskModel",
   "taskEffort",
   "taskCodexModel",
+  // Read by the web page (client.js) when it opens the chat view.
+  "chatName",
   "taskCodexEffort",
+  // Read per request and per round (inbox.ts, inbox-route.ts); the timer follows a flip of `inbox` (index.ts).
+  "inbox",
+  "inboxName",
+  "inboxVaults",
+  "inboxEvery",
+  "inboxParallel",
+  "inboxPerRound",
   "maxImageEdge",
   "imageQuality",
   "compressThresholdBytes",

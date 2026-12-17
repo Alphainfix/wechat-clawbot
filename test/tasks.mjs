@@ -28,6 +28,8 @@ process.env.TZ = "America/New_York";
 const STATE = mkdtempSync(join(tmpdir(), "clawbot-tasks-"));
 process.env.CLAWBOT_STATE_DIR = STATE;
 process.on("exit", () => rmSync(STATE, { recursive: true, force: true }));
+// The fake codex further down is CommonJS: under a TMPDIR inside a "type": "module" package it would be read as ESM.
+writeFileSync(join(STATE, "package.json"), '{ "type": "commonjs" }\n');
 
 let pass = 0;
 let fail = 0;
@@ -41,8 +43,9 @@ const lib = (p) => join(ROOT, "lib", p);
 
 const { setLogLevel } = await import(lib("ilink/util/logger.js"));
 setLogLevel?.("ERROR");
+const FENCE = await import(join(ROOT, "lib/tool-fence.js"));
 const { TaskTable, registerTaskTools, registerReportTaskTool, onTaskSessionEvent, taskFooter, taskNumber, taskFolder, REPORT_TOOL, TASK_SOURCE, TASK_HIDDEN_TOOLS,
-  setFallbackDelay, openSubagentRuns, resumeDshTasks, relayText, highestEffort, modelLabel, taskArchived } = await import(lib("tasks.js"));
+  setFallbackDelay, openSubagentRuns, resumeDshTasks, relayText, highestEffort, modelLabel, taskArchived, startDshTask } = await import(lib("tasks.js"));
 setFallbackDelay(5); // the plugin waits 1.5 s for a queued message to start the next turn
 
 const OWNER = "owner@im.wechat";
@@ -108,7 +111,7 @@ function fakeHost() {
       followup: (m) => { order.push(["message", id]); made.push(["followup", id, m]); },
       steer: (m) => { order.push(["message", id]); made.push(["steer", id, m]); },
       cancel: (reason) => made.push(["cancel", id, reason]),
-      // The host's restrict() throws for a name it does not know (bridge.ts restrictTools).
+      // The host's restrict() throws for a name it does not know (DSH 0.2; tool-fence.ts skips just that one).
       ctx: {
         // The agent's scope: subagent/start and subagent/end reach listeners here (lifecycle edges).
         listeners: [],
@@ -127,11 +130,14 @@ function fakeHost() {
   // Every new conversation gets its own id, as the host's do (counted, not agents.size + 1: once a test drops an
   // agent, that would hand the next conversations an id already in use).
   let created = 0;
+  // The preset each new conversation was asked for (undefined: the host's default).
+  const presetsUsed = [];
   const controller = {
-    create: async ({ cwd }) => {
+    create: async ({ cwd, agentPreset }) => {
       created += 1;
       const id = `s-${created}`;
       made.push(["create", id, cwd]);
+      presetsUsed.push(`${id}:${agentPreset ?? "default"}`);
       agents.set(id, agentFor(id, cwd));
       return { sessionId: id };
     },
@@ -197,7 +203,7 @@ function fakeHost() {
     agents: { get: (id) => agents.get(String(id)) },
     tools: { register: (t) => { tools.set(t.name, t); return () => tools.delete(t.name); } },
   };
-  return { ctx, made, agents, surfaces, append, tools, restricts, order, unknownTools, agentFor, llmCalls, archived, without, state };
+  return { ctx, made, agents, surfaces, append, tools, restricts, order, unknownTools, agentFor, llmCalls, archived, without, state, services, presetsUsed };
 }
 const hiddenFor = (host, id) => host.restricts.filter(([s]) => s === id).map(([, name]) => name).sort().join();
 
@@ -217,6 +223,22 @@ const hiddenFor = (host, id) => host.restricts.filter(([s]) => s === id).map(([,
     again.list().map((t) => `${t.id}:${t.status}`).join());
   check("table: the file is 0600", (statSync(file).mode & 0o777) === 0o600);
   check("table: a task is found by its conversation", again.bySession("s-2")?.id === 2 && again.bySession("nope") === undefined);
+  // Two DSH on one computer share the folder (monitor-lock.ts): what the other one wrote is read, and its
+  // numbers are not handed out again (each used to go on from the copy it read at start).
+  const shared = join(STATE, "table", "shared.jsonl");
+  const mine = new TaskTable(shared);
+  const theirs = new TaskTable(shared);
+  mine.list();
+  theirs.list();
+  const at = Date.now();
+  mine.put({ id: mine.nextId(), title: "任务 #1：这边派的", computer: "mac", cwd: "/tmp", sessionId: "s-a", status: "running", createdAt: at, updatedAt: at });
+  const theirNext = theirs.nextId();
+  theirs.put({ id: theirNext, title: `任务 #${theirNext}：那边派的`, computer: "mac", cwd: "/tmp", sessionId: "s-b", status: "running", createdAt: at, updatedAt: at });
+  const myNext = mine.nextId();
+  mine.put({ ...mine.get(2), status: "done", updatedAt: at + 1 });
+  check("table: another process's writes are read: no task number is handed out twice, and its updates are seen",
+    theirNext === 2 && myNext === 3 && mine.get(2)?.title === "任务 #2：那边派的" && theirs.get(2)?.status === "done" && theirs.get(1)?.sessionId === "s-a",
+    JSON.stringify({ theirNext, myNext, theirs: theirs.list().map((t) => `${t.id}:${t.status}`) }));
 }
 
 // ------------------------------------------------------------------ helpers
@@ -228,8 +250,12 @@ check("footer: names the task's number and report_task, and says not to message 
   taskFooter(7).includes("任务编号 #7") && taskFooter(7).includes(`${REPORT_TOOL}（task_id 填 7）`) && taskFooter(7).includes("不要用 notify_wechat"));
 check("footer: says nobody watches it in the web UI, and that a question goes through report_task, then it stops and waits",
   taskFooter(7).includes("没人在网页上看着") && taskFooter(7).includes("status 填 question") && taskFooter(7).includes("问完就停下等"));
-check("fence: a task's conversation goes without ask_user_question (its card waits in the web UI, with no time limit) and notify_wechat",
-  TASK_HIDDEN_TOOLS.join() === "ask_user_question,notify_wechat");
+check("fence: a task's conversation gets the WeChat list (plugin_manager, computer use, present, goals, restart_harness, ...), keeps report_task, and goes without ask_user_question and notify_wechat (2.0.0, C4)",
+  TASK_HIDDEN_TOOLS.join() === [...FENCE.WECHAT_HIDDEN_TOOLS.filter((n) => n !== REPORT_TOOL), "ask_user_question"].join()
+    && !TASK_HIDDEN_TOOLS.includes(REPORT_TOOL)
+    && ["ask_user_question", "notify_wechat", "cua_run_code", "cua", "plugin_manager", "cordis_inspect", "present", "create_goal", "update_goal", "get_goal", "restart_harness"].every((n) => TASK_HIDDEN_TOOLS.includes(n))
+    && !["image_generate", "video_generate", "x_search", "bash", "subagent"].some((n) => TASK_HIDDEN_TOOLS.includes(n)),
+  TASK_HIDDEN_TOOLS.join());
 check("relay: the owner's words and the bot's addition together → 「[小bot 转来]」, the owner's quoted, the bot's marked as its own",
   relayText("要中文", "模板在 ~/模板.md") === "[小bot 转来]\n机主的原话：「要中文」\n小bot 的补充（小bot 自己的安排，不是机主的原话）：模板在 ~/模板.md",
   JSON.stringify(relayText("要中文", "模板在 ~/模板.md")));
@@ -291,6 +317,25 @@ check("tools: 「派活」 always means dispatch_task, even for a small job (11-
 }
 const call = (name, args, exec = {}) => botTools.get(name).execute(args, exec);
 
+// The owner's choice: while the default agent preset runs code (PTC), a task's conversation starts on standard.
+{
+  const ptcHost = fakeHost();
+  const roster = (defaultId) => ({ compositionInventory: async () => [
+    { id: "standard", isDefault: defaultId === "standard", rows: [{ moduleName: "@deepseek-ai/dsh-tool-fs", enabled: true }] },
+    { id: "ptc", isDefault: defaultId === "ptc", rows: [{ moduleName: "@deepseek-ai/dsh-tool-registry-ptc", enabled: true }] },
+  ] });
+  const ptcWork = join(STATE, "work-ptc");
+  mkdirSync(ptcWork, { recursive: true });
+  ptcHost.services.set("agentPresets", roster("ptc"));
+  const onPtc = await startDshTask(ptcHost.ctx, NO_TASK_MODEL, new TaskTable(join(STATE, "tasks-ptc.jsonl")), { name: "看看", body: "看一下", cwd: ptcWork });
+  ptcHost.services.set("agentPresets", roster("standard"));
+  const onStandard = await startDshTask(ptcHost.ctx, NO_TASK_MODEL, new TaskTable(join(STATE, "tasks-ptc.jsonl")), { name: "再看看", body: "再看一下", cwd: ptcWork });
+  ptcHost.services.delete("agentPresets");
+  const noRoster = await startDshTask(ptcHost.ctx, NO_TASK_MODEL, new TaskTable(join(STATE, "tasks-ptc.jsonl")), { name: "三看", body: "三看", cwd: ptcWork });
+  check("preset: a PTC default → the task's conversation is created on standard; a standard default or no preset service → the host's default, as before",
+    onPtc.ok && onStandard.ok && noRoster.ok && ptcHost.presetsUsed.join() === "s-1:standard,s-2:default,s-3:default", ptcHost.presetsUsed.join());
+}
+
 {
   const r = await call("dispatch_task", { title: "整理周报", instructions: "用户在微信里说：把这周的周报整理一下", folder: work });
   const steps = host.made.map(([step]) => step);
@@ -305,10 +350,12 @@ const call = (name, args, exec = {}) => botTools.get(name).execute(args, exec);
     textOf(first).slice(0, 120));
   check("dispatch: the task is on the table, running, with its conversation and folder",
     task?.status === "running" && task.sessionId === "s-1" && task.cwd === work && task.computer === "mac");
+  check("dispatch: the record keeps what was asked (the board's task history shows it), without the footer",
+    task?.ask === "用户在微信里说：把这周的周报整理一下", JSON.stringify(task?.ask));
   const firstHide = host.order.findIndex(([what, id]) => what === "restrict" && id === "s-1");
   const firstMessage = host.order.findIndex(([what, id]) => what === "message" && id === "s-1");
-  check("dispatch: the new conversation hides ask_user_question and notify_wechat, before its first message",
-    hiddenFor(host, "s-1") === "ask_user_question,notify_wechat" && firstHide >= 0 && firstHide < firstMessage,
+  check("dispatch: the new conversation hides TASK_HIDDEN_TOOLS (ask_user_question, notify_wechat, computer use), before its first message",
+    hiddenFor(host, "s-1") === [...TASK_HIDDEN_TOOLS].sort().join() && firstHide >= 0 && firstHide < firstMessage,
     `${hiddenFor(host, "s-1")} ${firstHide} ${firstMessage}`);
   check("dispatch: the bot is told the number and where it runs", /#1/.test(r.summary) && /会回报/.test(r.summary), r.summary);
 
@@ -332,14 +379,15 @@ const call = (name, args, exec = {}) => botTools.get(name).execute(args, exec);
   sender = OWNER;
   check("dispatch: refused for a folder that does not exist, and for anyone but the owner; nothing is made",
     !missing.ok && !friend.ok && /机主/.test(friend.summary) && host.made.filter(([s]) => s === "create").length === 1, `${missing.summary} | ${friend.summary}`);
-  check("dispatch: a turn with no WeChat sender (a reminder, the web UI) may dispatch", desk.ok);
+  check("dispatch: a turn with no WeChat sender (the desktop pet, a reminder) may dispatch", desk.ok);
 }
 
 // ------------------------------------------------------------------ report_task
 const sent = [];
+let failSend;
 const reportDeps = {
   config, getAccount: () => ({ configured: true, userId: OWNER }),
-  sendText: async (to, text) => { sent.push({ to, text }); },
+  sendText: async (to, text) => { if (failSend !== undefined) throw failSend; sent.push({ to, text }); },
   table: () => table,
 };
 registerReportTaskTool(host.ctx, reportDeps);
@@ -365,6 +413,13 @@ const say = (sessionId, text) => ev(sessionId, "assistant/message", { message: {
     !wrong.ok && !unknown.ok && !bad.ok && !empty.ok && sent.length === 1, [wrong, unknown, bad, empty].map((x) => x.summary).join(" | "));
   await report.execute({ task_id: "2", status: "progress", text: "查到一半" }, { agent: { session: { id: "s-2" } } });
   check("report_task: progress keeps the task running", table.get(2)?.status === "running" && sent.at(-1)?.text.startsWith("〔任务 #2 进度〕"));
+  // No backlog here: a report that does not go out cannot be kept either (audit A6).
+  failSend = new Error("sendMessage ret=-14 errmsg=session timeout");
+  const lost = await report.execute({ task_id: "2", status: "done", text: "写好了" }, { agent: { session: { id: "s-2" } } });
+  failSend = undefined;
+  check("report_task: a report that neither went out nor was kept says so, and the task is not marked done or reported (audit A6)",
+    !lost.ok && /没发出去/.test(lost.summary) && table.get(2)?.status === "running" && table.get(2)?.last?.kind === "progress",
+    JSON.stringify({ lost, task: table.get(2) }));
 }
 
 // ------------------------------------------------------------------ the fallback
@@ -388,8 +443,9 @@ const say = (sessionId, text) => ev(sessionId, "assistant/message", { message: {
   ev("s-4", "turn/start", { turn: 1 });
   ev("s-4", "turn/end", { turn: 1, reason: { kind: "error", error: { message: "upstream 429" } } });
   await sleep(30);
-  check("fallback: a turn that ended in an error makes the task failed, saying so",
-    table.get(4)?.status === "failed" && sent.at(-1).text.startsWith("〔任务 #4 没做成〕") && sent.at(-1).text.includes("upstream 429"), JSON.stringify(sent.at(-1)));
+  check("fallback: a turn that ended in an error makes the task failed, saying so in plain words (the host's error text stays out)",
+    table.get(4)?.status === "failed" && sent.at(-1).text.startsWith("〔任务 #4 没做成〕")
+      && /出错了，模型暂时出错。回我一句，我让它接着做。/.test(sent.at(-1).text) && !sent.at(-1).text.includes("upstream"), JSON.stringify(sent.at(-1)));
   // Task 1 reported done: a later turn there (the owner chatting with it in the web UI) is theirs, not reported.
   const afterDone = sent.length;
   ev("s-1", "turn/start", { turn: 5 });
@@ -415,7 +471,7 @@ const say = (sessionId, text) => ev(sessionId, "assistant/message", { message: {
   ev("s-1", "turn/start", { turn: 7 });
   ev("s-1", "user/message");
   check("fence: a woken conversation's new agent is fenced at its first event, once",
-    host.restricts.length === before + 2 && host.restricts.slice(before).map(([s, n]) => `${s}:${n}`).sort().join() === "s-1:ask_user_question,s-1:notify_wechat",
+    host.restricts.length === before + TASK_HIDDEN_TOOLS.length && host.restricts.slice(before).map(([s, n]) => `${s}:${n}`).sort().join() === TASK_HIDDEN_TOOLS.map((n) => `s-1:${n}`).sort().join(),
     JSON.stringify(host.restricts.slice(before)));
   host.agents.set("web-1", host.agentFor("web-1", work));
   ev("web-1", "turn/start", { turn: 1 });
@@ -427,8 +483,8 @@ const say = (sessionId, text) => ev(sessionId, "assistant/message", { message: {
   const mark = host.restricts.length;
   ev("s-3", "turn/start", { turn: 2 });
   host.unknownTools.clear();
-  check("fence: a name the host does not know is skipped, the other is still hidden",
-    host.restricts.slice(mark).map(([s, n]) => `${s}:${n}`).join() === "s-3:notify_wechat", JSON.stringify(host.restricts.slice(mark)));
+  check("fence: a name the host does not know is skipped, the others are still hidden",
+    host.restricts.slice(mark).map(([s, n]) => `${s}:${n}`).join() === TASK_HIDDEN_TOOLS.filter((n) => n !== "ask_user_question").map((n) => `s-3:${n}`).join(), JSON.stringify(host.restricts.slice(mark)));
   // No live agent (closed, not woken yet): nothing to fence, and nothing breaks.
   host.agents.delete("s-4");
   let threw = false;
@@ -446,15 +502,16 @@ const say = (sessionId, text) => ev(sessionId, "assistant/message", { message: {
   ev("g-1", "turn/start", { turn: 1 });
   ev("x-1", "turn/start", { turn: 1 });
   const subHidden = host.restricts.slice(sub).map(([s, n]) => `${s}:${n}`).sort().join();
-  check("fence: a task's subagent, and the subagent's own, hide the same tools; someone else's subagent keeps them",
-    subHidden === "c-1:ask_user_question,c-1:notify_wechat,g-1:ask_user_question,g-1:notify_wechat", subHidden);
+  check("fence: a task's subagent, and the subagent's own, hide the subagent list (the WeChat list and ask_user_question, no report_task); someone else's subagent keeps them",
+    subHidden === ["c-1", "g-1"].flatMap((s) => FENCE.SUBAGENT_HIDDEN_TOOLS.map((n) => `${s}:${n}`)).sort().join()
+      && FENCE.SUBAGENT_HIDDEN_TOOLS.includes(REPORT_TOOL) && FENCE.SUBAGENT_HIDDEN_TOOLS.includes("ask_user_question"), subHidden);
   // A subagent whose agent is not registered yet: no decision until it is (nothing is cached).
   const early = host.restricts.length;
   ev("c-2", "turn/start", { turn: 1 });
   host.agents.set("c-2", host.agentFor("c-2", work, "s-1"));
   ev("c-2", "user/message");
   check("fence: a subagent seen before its agent is registered is fenced at its next event",
-    host.restricts.slice(early).map(([s]) => s).join() === "c-2,c-2", JSON.stringify(host.restricts.slice(early)));
+    host.restricts.slice(early).map(([s]) => s).join() === FENCE.SUBAGENT_HIDDEN_TOOLS.map(() => "c-2").join(), JSON.stringify(host.restricts.slice(early)));
 
   // The fallback while a subagent works: counted from the host's lifecycle edges, so an
   // out-of-process one (claude_code, subagent_codex: no child agent at all) counts too.
@@ -536,6 +593,23 @@ const say = (sessionId, text) => ev(sessionId, "assistant/message", { message: {
   resumeDshTasks(host.ctx, reportDeps, { afterMs: 10, uptimeLimitS: 0 });
   await sleep(40);
   check("restart: a plugin reload in a running DSH leaves the tasks alone", table.get(t5.id)?.status === "running");
+  // Another DSH on this computer runs the bot (monitor-lock.ts): the tasks' conversations are that DSH's.
+  const before5 = sent.length;
+  resumeDshTasks(host.ctx, reportDeps, { afterMs: 10, uptimeLimitS: 1e9, giveUpMs: 0, botElsewhere: () => "DSH 桌面版 (pid 4242)" });
+  await sleep(40);
+  check("restart: while another DSH on this computer runs the bot, none of its tasks is taken for cut off here",
+    table.get(t5.id)?.status === "running" && sent.length === before5);
+  // The holder lets go soon after (the lock the DSH before this one left behind, taken over): the tasks are
+  // looked at then. They used to be looked at once, 30 s in, and never again.
+  let holder = "DSH 桌面版 (pid 4242)";
+  resumeDshTasks(host.ctx, reportDeps, { afterMs: 10, retryMs: 20, uptimeLimitS: 1e9, botElsewhere: () => holder });
+  await sleep(60);
+  const heldOff = table.get(t5.id)?.status === "running" && sent.length === before5;
+  holder = undefined;
+  await sleep(100);
+  check("restart: …and looked at again once that settles: then a task cut off is reported",
+    heldOff && table.get(t5.id)?.status === "stopped" && sent.slice(before5).some((x) => x.text.startsWith(`〔任务 #${t5.id} 停了，没回报〕`)),
+    JSON.stringify(sent.slice(before5)));
 }
 
 // ------------------------------------------------------------------ follow up, cancel, list
@@ -771,8 +845,8 @@ const say = (sessionId, text) => ev(sessionId, "assistant/message", { message: {
   ev(blocked.t.sessionId, "turn/end", { turn: 2, reason: { kind: "blocked" } });
   await sleep(40);
   const blockedSaid = toOwner(blocked.t, from);
-  check("fallback: a turn the host refused (blocked), not archived: 「〔任务 #N 没做成〕…DSH 没让这一轮跑（blocked）」, the task failed; an earlier turn's reply is not quoted",
-    blocked.r.ok && blockedSaid.length === 1 && blockedSaid[0] === `〔任务 #${blocked.t.id} 没做成〕被拦下的：DSH 没让这一轮跑（blocked），什么都没做。`
+  check("fallback: a turn the host refused (blocked), not archived: 「〔任务 #N 没做成〕…DSH 没让它开始，什么都没做。」 and no 「回我一句」 (it would be refused again), the task failed; an earlier turn's reply is not quoted",
+    blocked.r.ok && blockedSaid.length === 1 && blockedSaid[0] === `〔任务 #${blocked.t.id} 没做成〕被拦下的：DSH 没让它开始，什么都没做。再让它做多半还是一样；可以在网页里打开它的会话看看原因，或者让我重新派一个。`
       && table.get(blocked.t.id)?.status === "failed",
     JSON.stringify(blockedSaid));
 
@@ -784,11 +858,29 @@ const say = (sessionId, text) => ev(sessionId, "assistant/message", { message: {
   ev(midway.t.sessionId, "turn/end", { turn: 1, reason: { kind: "blocked" } });
   await sleep(40);
   const midwaySaid = toOwner(midway.t, from);
-  check("fallback: blocked after it already said something this turn: 「DSH 中途没让这一轮接着跑」 with what it said, never 「什么都没做」",
+  check("fallback: blocked after it already said something this turn: 「DSH 中途没让它继续」 with what it said, never 「什么都没做」",
     midway.r.ok && midwaySaid.length === 1
-      && midwaySaid[0] === `〔任务 #${midway.t.id} 没做成〕中途被拦下的：DSH 中途没让这一轮接着跑（blocked）。它最后说：先把目录列出来了`
+      && midwaySaid[0] === `〔任务 #${midway.t.id} 没做成〕中途被拦下的：DSH 中途没让它继续。再让它做多半还是一样；可以在网页里打开它的会话看看原因，或者让我重新派一个。它最后说：先把目录列出来了`
       && table.get(midway.t.id)?.status === "failed",
     JSON.stringify(midwaySaid));
+
+  // A used-up quota or a key that does not work: running it again fails the same way, so no 「回我一句」.
+  for (const [code, label, next] of [
+    ["ACCOUNT_QUOTA", "模型额度用完了", "要接着做，先给这个模型充值，或者让我换个模型重新派。"],
+    ["QUOTA", "模型额度用完了", "要接着做，先给这个模型充值，或者让我换个模型重新派。"],
+    ["INVALID_CREDENTIAL", "模型的 key 不能用", "要接着做，先在 DSH 里换一个能用的 key，或者让我换个模型重新派。"],
+    ["TIMEOUT", "模型响应超时", "回我一句，我让它接着做。"],
+  ]) {
+    const one = await dispatchOne(`出错的 ${code}`);
+    from = sent.length;
+    ev(one.t.sessionId, "turn/start", { turn: 1 });
+    ev(one.t.sessionId, "turn/end", { turn: 1, reason: { kind: "error", error: { code, message: `${code} from upstream` } } });
+    await sleep(40);
+    const said = toOwner(one.t, from);
+    check(`fallback: an error ${code} says 「${label}」 and offers ${next.startsWith("回我一句") ? "「回我一句」 (it may pass)" : "what would help instead of 「回我一句」"}`,
+      one.r.ok && said.length === 1 && said[0] === `〔任务 #${one.t.id} 没做成〕出错的 ${code}：出错了，${label}。${next}`
+        && table.get(one.t.id)?.status === "failed", JSON.stringify(said));
+  }
 
   // Archived in the web UI while it worked: the host stops the turn (aborted) and will not run the conversation again.
   const arch = await dispatchOne("被归档的");
@@ -857,7 +949,7 @@ const say = (sessionId, text) => ev(sessionId, "assistant/message", { message: {
   const [earlySaid] = toOwner(early.t, from);
   const [laterSaid] = toOwner(later.t, from);
   check("fallback: events with no place in the log are matched to the turn by time: a reply from before it started is not quoted, one after it is",
-    early.r.ok && later.r.ok && earlySaid?.endsWith("这一轮跑完了，但它没用 report_task 回报。") === true && laterSaid?.endsWith("它最后说：这一轮说的") === true,
+    early.r.ok && later.r.ok && earlySaid?.endsWith("这一轮做完了，但它没给我回话。回我一句，我让它接着做。") === true && laterSaid?.endsWith("它最后说：这一轮说的") === true,
     `${earlySaid} | ${laterSaid}`);
 
   // The host can write the last turn's reply and this turn's start in the same millisecond: the log's order tells them apart.
@@ -870,21 +962,26 @@ const say = (sessionId, text) => ev(sessionId, "assistant/message", { message: {
   await sleep(40);
   const [tiedSaid] = toOwner(tied.t, from);
   check("fallback: a reply logged in the same millisecond as the turn's start, but before it, is not quoted (the log's order decides, not the clock)",
-    tied.r.ok && tiedSaid === `〔任务 #${tied.t.id} 停了，没回报〕同一毫秒：这一轮跑完了，但它没用 report_task 回报。`, String(tiedSaid));
+    tied.r.ok && tiedSaid === `〔任务 #${tied.t.id} 停了，没回报〕同一毫秒：这一轮做完了，但它没给我回话。回我一句，我让它接着做。`, String(tiedSaid));
 }
 
 // ------------------------------------------------------------------ wiring
 {
   const bridgeSrc = readFileSync(join(ROOT, "src/bridge.ts"), "utf-8");
-  const at = bridgeSrc.indexOf("const deny = [");
   check("wiring: the WeChat conversation hides report_task (it reports with send_wechat_text)",
-    at >= 0 && bridgeSrc.slice(at, at + 600).includes("REPORT_TOOL"));
+    FENCE.WECHAT_HIDDEN_TOOLS.includes(REPORT_TOOL) && /fenceAgent\(agent, WECHAT_HIDDEN_TOOLS, "WeChat session", String\(this\.sessionId\)\)/.test(bridgeSrc));
   check("wiring: the bot's agent gets the task tools", /registerTaskTools\(agentCtx,/.test(bridgeSrc));
   const indexSrc = readFileSync(join(ROOT, "src/index.ts"), "utf-8");
   check("wiring: report_task is registered globally and the fallback hears session events, only in the current instance",
     /registerReportTaskTool\(ctx, taskDeps\)/.test(indexSrc) && /if \(!claim\.isCurrent\(\)\) return;\s*try \{\s*onTaskSessionEvent/.test(indexSrc));
   check("wiring: the session event reaches the fallback as the host published it (its seq and time tell this turn's replies from older ones)",
     /onTaskSessionEvent\(ctx, taskDeps, session, event\)/.test(indexSrc));
+  check("wiring: Codex runs left going are looked at only by the DSH that runs the bot (with two DSH on one computer), and taken on by one that takes the bot over",
+    /const resumeCodex = \(\): void => \{\n\s+if \(!claim\.isCurrent\(\) \|\| botElsewhere\(\) !== undefined\) return;[\s\S]{0,120}resumeCodexTasks\(taskTable\(\), 5000, \{ here: \(\) => botElsewhere\(\) === undefined \}\);/.test(indexSrc)
+      && /onBotHere = \(\) => \{[\s\S]{0,120}resumeCodex\(\);/.test(indexSrc) && /void claim\.ready\.then\(resumeCodex\);/.test(indexSrc)
+      && !/resumeCodexTasks\(taskTable\(\)\);/.test(indexSrc));
+  check("wiring: the DSH that runs the bot looks again every minute, so a run the other DSH starts later is taken on (that one leaves its end here); a replaced instance stops looking",
+    /const codexLook = setInterval\(\(\) => \{\s*if \(superseded\) \{\s*clearInterval\(codexLook\);\s*return;\s*\}\s*resumeCodex\(\);\s*\}, 60_000\);\s*codexLook\.unref\?\.\(\);/.test(indexSrc));
   check("wiring: the host's selectModel was never called (it would change the web UI's default model)",
     !host.made.some(([s]) => s === "host-selectModel"));
 }
@@ -893,8 +990,10 @@ const say = (sessionId, text) => ev(sessionId, "assistant/message", { message: {
 // A fake `codex` (the shapes of `codex exec --json` from real 0.171 runs) answers by what the instructions say.
 {
   const { chmodSync } = await import("node:fs");
-  const { resumeCodexTasks } = await import(lib("tasks.js"));
+  const { resumeCodexTasks, finishCodexRun } = await import(lib("tasks.js"));
   const { startCodexRun, runFiles } = await import(lib("codex-tasks.js"));
+  /** The runs this process started and still holds; taking one out is what a DSH restart does (codex-tasks.ts). */
+  const liveRuns = () => globalThis[Symbol.for("clawbot.codex-live-runs")];
   const FAKE = join(STATE, "fake-codex");
   writeFileSync(FAKE, `#!/usr/bin/env node
 const fs = require("node:fs");
@@ -937,6 +1036,7 @@ setTimeout(() => {
     d.ok && /Codex/.test(d.summary) && /approve for me/.test(d.summary) && !host.made.some(([s]) => s === "create")
       && t1.agent === "codex" && t1.sessionId === `codex:${t1.id}` && t1.codex?.runs.length === 1 && Number.isSafeInteger(t1.codex.runs[0].pid),
     `${JSON.stringify(d)} ${JSON.stringify(t1)}`);
+  check("codex: the record keeps what was asked, for the task history", t1.ask === "用户说：数一下文件", JSON.stringify(t1.ask));
   await until(() => table.get(t1.id)?.status === "done");
   const done1 = table.get(t1.id);
   check("codex: when the run ends the task is done, the thread is kept, and the owner gets the answer without the status line",
@@ -989,6 +1089,7 @@ setTimeout(() => {
   const id5 = table.nextId();
   const dir5 = join(STATE, "tasks", String(id5));
   const still = startCodexRun({ dir: dir5, n: 1, cwd: work, prompt: "FAKE:slow", binary: FAKE });
+  liveRuns().delete(still.run.pid);
   const now = Date.now();
   table.put({ id: id5, title: `任务 #${id5}：重启时还在跑`, computer: "mac", agent: "codex", cwd: work, sessionId: `codex:${id5}`, status: "running", createdAt: now, updatedAt: now, codex: { dir: dir5, runs: [still.run] } });
   const id6 = id5 + 1;
@@ -1006,6 +1107,56 @@ setTimeout(() => {
   resumeCodexTasks(table, 100);
   await sleep(300);
   check("restart: each run is reported once", sent.filter((x) => x.text.startsWith(`〔任务 #${id5} `)).length === reports5 && reports5 === 1);
+
+  // Another DSH takes the bot over while a run goes on: this one stops watching; the one running the bot takes it on.
+  const id7 = table.nextId();
+  const dir7 = join(STATE, "tasks", String(id7));
+  const run7 = startCodexRun({ dir: dir7, n: 1, cwd: work, prompt: "FAKE:slow", binary: FAKE });
+  liveRuns().delete(run7.run.pid);
+  const ended7 = new Promise((resolve) => run7.onExit(resolve));
+  table.put({ id: id7, title: `任务 #${id7}：中途换了 DSH`, computer: "mac", agent: "codex", cwd: work, sessionId: `codex:${id7}`, status: "running", createdAt: now, updatedAt: now, codex: { dir: dir7, runs: [run7.run] } });
+  let here7 = true;
+  resumeCodexTasks(table, 50, { here: () => here7 });
+  await sleep(150);
+  here7 = false;
+  await ended7;
+  await sleep(200);
+  const leftAlone7 = table.get(id7)?.status === "running" && !sent.some((x) => x.text.startsWith(`〔任务 #${id7} `));
+  resumeCodexTasks(table, 50, { here: () => true });
+  await until(() => table.get(id7)?.status === "done", 2000);
+  check("takeover: a DSH that no longer runs the bot stops watching a Codex run; the one that takes the bot over reports it, once",
+    leftAlone7 && table.get(id7)?.status === "done" && sent.filter((x) => x.text.startsWith(`〔任务 #${id7} `)).length === 1,
+    JSON.stringify(sent.filter((x) => x.text.includes(`#${id7}`))));
+
+  // A run ending in a DSH that waits while another one runs the bot is left to that one (it watches it as well).
+  const id8 = table.nextId();
+  const dir8 = join(STATE, "tasks", String(id8));
+  const run8 = startCodexRun({ dir: dir8, n: 1, cwd: work, prompt: "数", binary: FAKE });
+  await new Promise((resolve) => run8.onExit(resolve));
+  table.put({ id: id8, title: `任务 #${id8}：在另一个 DSH 做完`, computer: "mac", agent: "codex", cwd: work, sessionId: `codex:${id8}`, status: "running", createdAt: now, updatedAt: now, codex: { dir: dir8, runs: [run8.run] } });
+  reportDeps.unavailable = () => "这台电脑上另一个 DSH（DSH 桌面版 (pid 4242)）正在运行这个微信 bot";
+  await finishCodexRun(id8, 1, 0);
+  const waited8 = table.get(id8)?.status === "running" && table.get(id8)?.codex?.runs[0].endedAt === undefined && !sent.some((x) => x.text.startsWith(`〔任务 #${id8} `));
+  delete reportDeps.unavailable;
+  // The bot's DSH: its next look (resumeCodexTasks, every minute in index.ts) finds the run ended and reports it.
+  resumeCodexTasks(table, 50);
+  await until(() => table.get(id8)?.status === "done", 2000);
+  check("gate: while another DSH runs the bot, a Codex run that ends here is not reported or marked from here; the bot's DSH reports it on its next look, once",
+    waited8 && table.get(id8)?.status === "done" && sent.filter((x) => x.text.startsWith(`〔任务 #${id8} `)).length === 1);
+
+  // cancel_task on a run from before a restart whose pid is another program now: that program is never stopped.
+  const { spawn } = await import("node:child_process");
+  const stranger = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+  stranger.unref();
+  const id9 = table.nextId();
+  table.put({ id: id9, title: `任务 #${id9}：进程号换了人`, computer: "mac", agent: "codex", cwd: work, sessionId: `codex:${id9}`, status: "running", createdAt: now, updatedAt: now,
+    codex: { dir: join(STATE, "tasks", String(id9)), runs: [{ n: 1, pid: stranger.pid, startedAt: now }] } });
+  const c9 = await call("cancel_task", { task_id: String(id9) });
+  let strangerAlive = false;
+  try { process.kill(stranger.pid, 0); strangerAlive = true; } catch { strangerAlive = false; }
+  try { process.kill(stranger.pid, "SIGKILL"); } catch { /* already gone */ }
+  check("cancel_task: a pid that is another program now (not the run's command line) is never stopped; the task is cancelled",
+    strangerAlive && c9.ok && table.get(id9)?.status === "cancelled" && /Codex 这会儿没在跑/.test(c9.summary), JSON.stringify(c9));
 
   // Codex runs on its own model settings: a model or effort named for it is not looked up and not passed on, and the bot is told.
   const asked = host.llmCalls.length;

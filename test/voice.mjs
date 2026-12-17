@@ -164,8 +164,9 @@ const { normalizeConfig, HOT_FIELDS } = await import(lib("config.js"));
   // The reply when a voice message has no transcript from either side.
   const reasons = ["off", "no-engine", "host-unprepared", "no-media", "download", "decode", "tools", "build", "language", "failed", "empty"];
   const notices = reasons.map((reason) => voiceNotice({ ok: false, reason }));
-  check("every such reply calls it a voice message, never a video",
-    notices.every((text) => text.startsWith("[DSH] ") && text.includes("语音") && !text.includes("视频")), notices.join(" | "));
+  // No 「[DSH]」 in front (audit B7): the plugin's own lines carry no tag, like its other messages.
+  check("every such reply calls it a voice message, never a video, with no tag in front",
+    notices.every((text) => text.startsWith("这条语音") && text.includes("语音") && !text.includes("视频")), notices.join(" | "));
   check("…and says what to do", notices.every((text) => /打字/.test(text)));
   check("the Mac's own models unusable (no command line tools) → the reply points at DSH's 语音输入 instead", /语音输入/.test(voiceNotice({ ok: false, reason: "tools" })));
   check("nothing understood → the reply says nothing was made out", /没听出/.test(voiceNotice({ ok: false, reason: "empty" })));
@@ -180,7 +181,7 @@ const { normalizeConfig, HOT_FIELDS } = await import(lib("config.js"));
   check("a file that could not be fetched is called a file", /文件/.test(unreadableNotice({ item_list: [{ type: 4 }] }) ?? "")
     && !/视频/.test(unreadableNotice({ item_list: [{ type: 4 }] }) ?? ""));
   check("something unknown is not called a video either", !/视频/.test(unreadableNotice({ item_list: [{ type: 99 }] }) ?? "视频")
-    && (unreadableNotice({ item_list: [{ type: 99 }] }) ?? "").startsWith("[DSH] "));
+    && (unreadableNotice({ item_list: [{ type: 99 }] }) ?? "").startsWith("收到一条"));
   check("an empty text message gets no reply", unreadableNotice({ item_list: [{ type: 1, text_item: { text: "" } }] }) === null
     && unreadableNotice({ item_list: [] }) === null);
 
@@ -326,7 +327,7 @@ const { normalizeConfig, HOT_FIELDS } = await import(lib("config.js"));
     writeFileSync(join(old, "inbound-raw.jsonl.1"), "{}\n", { mode: 0o644 });
     const probe = `const { InboundRouter } = await import(${JSON.stringify(new URL("../lib/inbound.js", import.meta.url).href)});
       const router = new InboundRouter({ config: { allowFrom: [] }, account: { accountId: "acc", userId: "u1", cdnBaseUrl: "http://127.0.0.1:9" },
-        bridge: { enqueueMessage: async () => {}, noteIncoming: () => {} }, pending: { popFor: () => undefined }, sendText: async () => {},
+        bridge: { enqueueMessage: async () => {}, noteIncoming: () => {} }, pending: { popFor: () => undefined, waitsFor: () => false }, sendText: async () => {},
         transcribeVoice: async () => ({ ok: false, reason: "no-engine" }) });
       await router.handle({ from_user_id: "u1", item_list: [{ type: 1, text_item: { text: "hi" } }] });`;
     execFileSync(process.execPath, ["--input-type=module", "-e", probe], { env: { ...process.env, CLAWBOT_STATE_DIR: old }, stdio: "pipe" });

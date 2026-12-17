@@ -26,6 +26,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { renameSyncRetry } from "./fs-retry.js";
+
 /** A still-pending reminder from a version-1 `schedule/change` stream. */
 export type LegacyReminder = {
   id: string;
@@ -48,7 +50,13 @@ export type ScheduleGeneration = 1 | 2;
 /** The slice of the pre-0.2.2 `schedule` service this module calls. */
 export type HostScheduleV1 = {
   create(sessionId: string, request: Record<string, unknown>): Promise<{ id: string; scheduledAt: string }>;
-  list(request: { sessionId: string }): Promise<ReadonlyArray<{ prompt: string; scheduledAt: string }>>;
+  list(request: { sessionId: string }): Promise<ReadonlyArray<{
+    id?: unknown;
+    kind?: unknown;
+    title?: unknown;
+    prompt: string;
+    scheduledAt: string;
+  }>>;
   catalog(): Promise<unknown>;
 };
 
@@ -66,13 +74,24 @@ export type HostScheduleV2 = {
   ): Promise<{ id: string; scheduledAt: string }>;
   list(request?: { active?: boolean; limit?: number; offset?: number }): Promise<{
     items?: ReadonlyArray<{
+      id?: unknown;
+      kind?: unknown;
+      title?: unknown;
+      rrule?: unknown;
       prompt: string;
       scheduledAt: string;
+      deliveryFloorEndsAt?: unknown;
+      status?: unknown;
       target?: { kind?: string; sessionId?: string };
     }>;
+    shown?: number;
     total?: number;
   }>;
   catalog(): Promise<unknown>;
+  /** One task, or `{ code: "schedule_not_found" }`. */
+  view(request: { id: string }): Promise<unknown>;
+  /** Deliver one task now without moving its next time (0.2.2+): the task, or a refusal `{ code }`. */
+  run?(request: { id: string }, signal?: AbortSignal): Promise<unknown>;
 };
 
 /** Page size used when walking the Host-wide list (the Host caps it at 500). */
@@ -80,6 +99,29 @@ const PAGE_LIMIT = 500;
 
 /** Hard stop so a Host that keeps answering a full page cannot spin forever. */
 const MAX_PAGES = 100;
+
+/**
+ * One task as the Host lists it, with what the pet's status bar reads
+ * (pet-bar.ts). 0.2.2 gives every field; before it the list is the Session's
+ * active tasks with their timing, so `status` and `target` are filled in and
+ * `rrule` / `deliveryFloorEndsAt` never appear.
+ */
+export type HostTaskEntry = {
+  id: string;
+  /** Absent on a reminder written before tasks had titles. */
+  title?: string;
+  prompt: string;
+  /** `at`, `after`, `every`, `daily`, `weekly`, `cron`, `rrule` (0.2.2); absent if the Host did not say. */
+  kind?: string;
+  /** DTSTART and RRULE lines, for `kind: "rrule"`. */
+  rrule?: string;
+  scheduledAt: string;
+  /** End of the minimum delivery interval, while it is in the future (0.2.2). */
+  deliveryFloorEndsAt?: string;
+  /** `active`, `paused` or `ended`. */
+  status: string;
+  target: { kind?: string; sessionId?: string };
+};
 
 /**
  * One Host schedule service reduced to what this module needs, whichever shape
@@ -90,10 +132,23 @@ export type HostSchedule = {
   readonly generation: ScheduleGeneration;
   /** Active tasks delivered to this Session, regardless of who created them. */
   listSessionTasks(sessionId: string): Promise<ReadonlyArray<{ prompt: string; scheduledAt: string }>>;
+  /**
+   * Active tasks with their timing, for the status bar: on 0.2.2 every active
+   * task of the Host (the caller narrows by target), before it this Session's.
+   */
+  listTaskEntries(sessionId: string): Promise<HostTaskEntry[]>;
   createTask(
     sessionId: string,
     step: { title: string; prompt: string; timing: LegacyTiming },
   ): Promise<{ id: string; scheduledAt: string }>;
+  /** One task by id (its title, next time, status), or undefined when the Host has no such task. */
+  viewTask(sessionId: string, id: string): Promise<HostTaskEntry | undefined>;
+  /**
+   * Deliver one task to its session again now, without moving its next time
+   * (0.2.2+ `run`; absent before): true once the Host has taken it, false when
+   * it refused (no such task, one of its deliveries still running).
+   */
+  runTask?: (id: string) => Promise<boolean>;
 };
 
 type EventLike = { type: string; data?: unknown };
@@ -152,6 +207,23 @@ export function resolveHostSchedule(value: unknown): HostSchedule | undefined {
         }
         return tasks;
       },
+      async listTaskEntries() {
+        const entries: HostTaskEntry[] = [];
+        // Page while this page and the ones before it are fewer than the matching total.
+        for (let page = 0, offset = 0; page < MAX_PAGES; page += 1) {
+          const result = await service.list({ active: true, limit: PAGE_LIMIT, offset });
+          const items = Array.isArray(result?.items) ? result.items : [];
+          for (const item of items) {
+            const entry = taskEntry(item, item.status, item.target);
+            if (entry) entries.push(entry);
+          }
+          const shown = typeof result?.shown === "number" ? result.shown : items.length;
+          const total = typeof result?.total === "number" ? result.total : undefined;
+          if (total === undefined || shown <= 0 || offset + shown >= total) break;
+          offset += shown;
+        }
+        return entries;
+      },
       async createTask(sessionId, step) {
         const created = await service.create(
           { title: step.title, prompt: step.prompt, timing: step.timing, target: { kind: "session", sessionId } },
@@ -159,6 +231,17 @@ export function resolveHostSchedule(value: unknown): HostSchedule | undefined {
         );
         return { id: String(created.id), scheduledAt: created.scheduledAt };
       },
+      async viewTask(_sessionId, id) {
+        const found = asRecord(await service.view({ id }));
+        if (found === undefined || typeof found.code === "string") return undefined;
+        return taskEntry(found, found.status, found.target);
+      },
+      ...(typeof service.run === "function" ? {
+        runTask: async (id: string) => {
+          const ran = asRecord(await service.run!({ id }));
+          return ran !== undefined && typeof ran.code !== "string";
+        },
+      } : {}),
     };
   }
   if (isHostScheduleV1(value)) {
@@ -168,6 +251,16 @@ export function resolveHostSchedule(value: unknown): HostSchedule | undefined {
       async listSessionTasks(sessionId) {
         const tasks = await service.list({ sessionId });
         return tasks.map((task) => ({ prompt: task.prompt, scheduledAt: task.scheduledAt }));
+      },
+      async listTaskEntries(sessionId) {
+        // This list is already the Session's active tasks.
+        const tasks = await service.list({ sessionId });
+        const entries: HostTaskEntry[] = [];
+        for (const task of Array.isArray(tasks) ? tasks : []) {
+          const entry = taskEntry(task, "active", { kind: "session", sessionId });
+          if (entry) entries.push(entry);
+        }
+        return entries;
       },
       async createTask(sessionId, step) {
         const timing = step.timing;
@@ -179,6 +272,11 @@ export function resolveHostSchedule(value: unknown): HostSchedule | undefined {
         const created = await service.create(sessionId, request);
         return { id: String(created.id), scheduledAt: created.scheduledAt };
       },
+      async viewTask(sessionId, id) {
+        const tasks = await service.list({ sessionId });
+        const found = (Array.isArray(tasks) ? tasks : []).find((task) => String(task.id) === id);
+        return found === undefined ? undefined : taskEntry(found, "active", { kind: "session", sessionId });
+      },
     };
   }
   return undefined;
@@ -187,6 +285,29 @@ export function resolveHostSchedule(value: unknown): HostSchedule | undefined {
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   return value as Record<string, unknown>;
+}
+
+/** One listed task as a HostTaskEntry; undefined when it lacks an id, a prompt or a time. */
+function taskEntry(value: unknown, status: unknown, target: unknown): HostTaskEntry | undefined {
+  const r = asRecord(value);
+  if (!r) return undefined;
+  const id = typeof r.id === "string" || typeof r.id === "number" ? String(r.id) : undefined;
+  if (id === undefined || id === "" || typeof r.prompt !== "string" || typeof r.scheduledAt !== "string") return undefined;
+  const to = asRecord(target);
+  return {
+    id,
+    ...(typeof r.title === "string" ? { title: r.title } : {}),
+    prompt: r.prompt,
+    ...(typeof r.kind === "string" ? { kind: r.kind } : {}),
+    ...(typeof r.rrule === "string" ? { rrule: r.rrule } : {}),
+    scheduledAt: r.scheduledAt,
+    ...(typeof r.deliveryFloorEndsAt === "string" ? { deliveryFloorEndsAt: r.deliveryFloorEndsAt } : {}),
+    status: typeof status === "string" ? status : "",
+    target: {
+      ...(typeof to?.kind === "string" ? { kind: to.kind } : {}),
+      ...(typeof to?.sessionId === "string" ? { sessionId: to.sessionId } : {}),
+    },
+  };
 }
 
 function decodeLegacy(value: unknown): LegacyReminder | undefined {
@@ -331,7 +452,7 @@ function writeMarker(file: string, marker: MarkerFile): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(marker, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  renameSyncRetry(tmp, file);
 }
 
 export type MigrationReport = {

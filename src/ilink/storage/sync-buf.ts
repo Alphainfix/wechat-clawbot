@@ -76,6 +76,6 @@ export function loadGetUpdatesBuf(filePath: string): string | undefined {
  */
 export function saveGetUpdatesBuf(filePath: string, getUpdatesBuf: string): void {
   const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify({ get_updates_buf: getUpdatesBuf }, null, 0), "utf-8");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(filePath, JSON.stringify({ get_updates_buf: getUpdatesBuf }, null, 0), { encoding: "utf-8", mode: 0o600 });
 }

@@ -12,6 +12,8 @@ import path from "node:path";
 
 import { resolveStateDir } from "./ilink/storage/state-dir.js";
 import { logger } from "./ilink/util/logger.js";
+import { renameSyncRetry } from "./fs-retry.js";
+import { PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from "./state.js";
 
 const MAX_ENTRIES = 500;
 
@@ -45,10 +47,10 @@ function read(): QuoteHistoryFile {
 
 function write(data: QuoteHistoryFile): void {
   try {
-    fs.mkdirSync(path.dirname(historyPath()), { recursive: true });
+    fs.mkdirSync(path.dirname(historyPath()), { recursive: true, mode: PRIVATE_DIR_MODE });
     const tmp = `${historyPath()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data), "utf-8");
-    fs.renameSync(tmp, historyPath());
+    fs.writeFileSync(tmp, JSON.stringify(data), { encoding: "utf-8", mode: PRIVATE_FILE_MODE });
+    renameSyncRetry(tmp, historyPath());
   } catch (err) {
     logger.warn(`quote-history: write failed: ${String(err)}`);
   }

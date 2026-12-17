@@ -20,6 +20,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..");
 const TMP = mkdtempSync(join(tmpdir(), "clawbot-codex-tasks-"));
 process.on("exit", () => rmSync(TMP, { recursive: true, force: true }));
+// The fake codex below is CommonJS: under a TMPDIR inside a "type": "module" package it would be read as ESM.
+writeFileSync(join(TMP, "package.json"), '{ "type": "commonjs" }\n');
 
 let pass = 0;
 let fail = 0;
@@ -32,8 +34,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const { setLogLevel } = await import(join(ROOT, "lib/ilink/util/logger.js"));
 setLogLevel?.("ERROR");
-const { codexArgs, codexEnv, startCodexRun, readRunEvents, runOutcome, runAlive, stopRun, runFiles, activeRun, codexFooter } =
+const { codexArgs, codexEnv, startCodexRun, readRunEvents, runOutcome, checkRun, startedHere, stopRunChecked, runFiles, activeRun, codexFooter } =
   await import(join(ROOT, "lib/codex-tasks.js"));
+/** The runs this process started and still holds (codex-tasks.ts); taking one out is what a DSH restart does. */
+const liveRuns = () => globalThis[Symbol.for("clawbot.codex-live-runs")];
 
 // ------------------------------------------------------------------ a fake codex
 // Prints the same events as `codex exec --json`, writes -o, and records its argv next to -o.
@@ -121,7 +125,8 @@ const dir = join(TMP, "tasks", "1");
   const o = runOutcome(sum, files.last, code);
   check("outcome: 「状态：完成」 is done, and the status line is left out of what the owner reads",
     o.kind === "done" && o.text === "数好了：3 个文件。\n文件：/tmp/a.txt", JSON.stringify(o));
-  check("run: once it exited it is no longer alive", !runAlive(s.run.pid, files.last));
+  check("run: once it exited it is no longer alive (gone), nor held as this process's own", await checkRun(s.run.pid, files.last) === "gone"
+    && !startedHere(s.run.pid, files.last));
 
   const r = startCodexRun({ dir, n: 2, cwd: TMP, prompt: "[小bot 转达机主的话] 不算隐藏文件", threadId: sum.threadId, binary: FAKE });
   await waitExit(r);
@@ -155,11 +160,21 @@ const dir = join(TMP, "tasks", "1");
   const s = startCodexRun({ dir: slowDir, n: 1, cwd: TMP, prompt: "FAKE:slow", binary: FAKE });
   await sleep(300);
   const f = runFiles(slowDir, 1);
-  check("alive: a running run is alive by its pid and its own output file", runAlive(s.run.pid, f.last));
-  check("alive: the same pid with another run's file is not (a reused pid after a restart)", !runAlive(s.run.pid, join(TMP, "other.last.txt")));
-  check("alive: our own process is not a run", !runAlive(process.pid, f.last));
+  check("alive: a run this process started is its own until its exit is seen (no need to ask the system)",
+    startedHere(s.run.pid, f.last) && await checkRun(s.run.pid, f.last) === "same");
+  // As after a DSH restart: the run is no longer this process's child, only its pid and its command line tell.
+  liveRuns().delete(s.run.pid);
+  check("alive: after a restart a running run is known by its pid and its own output file in its command line",
+    !startedHere(s.run.pid, f.last) && await checkRun(s.run.pid, f.last) === "same");
+  check("alive: the same pid with another run's file is another program (a reused pid after a restart)",
+    await checkRun(s.run.pid, join(TMP, "other.last.txt")) === "other");
+  check("alive: our own process is not a run", await checkRun(process.pid, f.last) === "other");
+  check("stop: a pid that is another program now is never stopped",
+    await stopRunChecked(s.run.pid, join(TMP, "other.last.txt")) === "ended" && (() => { try { process.kill(s.run.pid, 0); return true; } catch { return false; } })());
+  check("stop: a pid whose command line cannot be read (Windows without PowerShell here) is left alone, unsure",
+    await stopRunChecked(s.run.pid, f.last, "win32") === "unsure" && (() => { try { process.kill(s.run.pid, 0); return true; } catch { return false; } })());
   const t0 = Date.now();
-  check("stop: cancel stops the run's process group", stopRun(s.run.pid));
+  check("stop: cancel stops the run's process group", await stopRunChecked(s.run.pid, f.last) === "stopped");
   const code = await waitExit(s);
   check("stop: it ends at once, by signal (no exit code), before it answered", code === null && Date.now() - t0 < 1000 && !existsSync(f.last), `${code} ${Date.now() - t0}ms`);
   const o = runOutcome(readRunEvents(f.events), f.last, code);

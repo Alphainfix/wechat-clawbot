@@ -248,7 +248,7 @@ export async function sendToDshSession(
  * without it; the first message goes in through sendToDshSession.
  */
 type StartControllerLike = {
-  create?: (request: { cwd: string }) => Promise<{ sessionId: unknown }>;
+  create?: (request: { cwd: string; agentPreset?: string }) => Promise<{ sessionId: unknown }>;
   rename?: (request: { sessionId: unknown; title: string }) => Promise<unknown>;
 };
 
@@ -263,12 +263,12 @@ export type StartSessionResult =
  * A new conversation in folder `cwd`, started the way the web UI's 新会话
  * starts one, with its own model (set on that conversation only), a title, and
  * a first message (source `kind`). For work that runs in a conversation of its
- * own: the MCP create route and dispatch_task (tasks.ts).
+ * own: the MCP create route, dispatch_task (tasks.ts), a recommendation run.
  * `status` on a failure is what an HTTP caller would answer.
  */
 export async function startDshSession(
   ctx: Context,
-  opts: { cwd: string; title?: string; text?: string; provider?: string; model?: string; reasoningEffort?: string; kind: string },
+  opts: { cwd: string; title?: string; text?: string; provider?: string; model?: string; reasoningEffort?: string; kind: string; agentPreset?: string },
 ): Promise<StartSessionResult> {
   let isDir = false;
   try {
@@ -289,7 +289,7 @@ export async function startDshSession(
   if (typeof controller?.create !== "function") {
     return { ok: false, status: 501, message: "这个 DSH 没有 sessionController.create，开不了新会话" };
   }
-  const created = await controller.create({ cwd: opts.cwd });
+  const created = await controller.create({ cwd: opts.cwd, ...(opts.agentPreset === undefined ? {} : { agentPreset: opts.agentPreset }) });
   const sessionId = String(created.sessionId);
   const done: string[] = [];
   if (opts.provider !== undefined && opts.model !== undefined) {
@@ -387,7 +387,17 @@ const RENDERED_TEXT = {
  * @param ctx - the plugin's root context, which can see the host services.
  * @param wechatSessionId - the bot's own session, left out of every list.
  */
-export function registerDshSessionTools(agentCtx: Context, ctx: Context, wechatSessionId: string): void {
+export function registerDshSessionTools(
+  agentCtx: Context,
+  ctx: Context,
+  wechatSessionId: string,
+  /**
+   * Why the round under way may not relay into another conversation (audit C5/SEC-04: only the owner's
+   * own rounds may), or undefined to go on. The tool fence keeps this tool out of such a round already;
+   * this is the second lock.
+   */
+  relayRefusal: () => string | undefined = () => undefined,
+): void {
   const others = async (): Promise<{ rows: DshSessionRow[]; degraded?: string }> => {
     const listed = await listDshSessions(ctx);
     return { ...listed, rows: listed.rows.filter((r) => r.id !== wechatSessionId) };
@@ -473,6 +483,8 @@ export function registerDshSessionTools(agentCtx: Context, ctx: Context, wechatS
       },
       output: { schema: RENDERED_TEXT, render: (_args, value) => [{ type: "text", text: value.summary }] },
       async execute(args) {
+        const refused = relayRefusal();
+        if (refused !== undefined) return { ok: false, summary: refused };
         const { session, text } = args as { session?: string; text?: string };
         const body = (text ?? "").trim();
         if (body === "") return { ok: false, summary: "消息是空的,没有发送" };

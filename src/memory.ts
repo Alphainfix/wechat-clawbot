@@ -16,6 +16,8 @@ import path from "node:path";
 import { resolveStateDir } from "./ilink/storage/state-dir.js";
 import { logger } from "./ilink/util/logger.js";
 import { zonedDate } from "./localtime.js";
+import { renameSyncRetry } from "./fs-retry.js";
+import { PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from "./state.js";
 
 /** Sections the memory file is organized into. */
 export const MEMORY_SECTIONS = ["基本档案", "偏好与习惯", "重要事实", "提醒事项"] as const;
@@ -36,8 +38,8 @@ export function ensureMemoryFile(): void {
   const p = memoryFilePath();
   try {
     if (fs.existsSync(p)) return;
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, seedMemoryText(), "utf-8");
+    fs.mkdirSync(path.dirname(p), { recursive: true, mode: PRIVATE_DIR_MODE });
+    fs.writeFileSync(p, seedMemoryText(), { encoding: "utf-8", mode: PRIVATE_FILE_MODE });
     logger.info("memory: seeded fresh memory.md");
   } catch (err) {
     logger.warn(`memory: seed failed err=${String(err)}`);
@@ -127,7 +129,7 @@ export function appendMemoryEntry(section: string, content: string): boolean {
   if (!text) return false;
   const refused = oneOffReminderReason(section, text);
   if (refused !== null) {
-    logger.info(`memory: refused one-off entry section=${section} content=${text}`);
+    logger.info(`memory: refused one-off entry section=${section} chars=${text.length}`);
     return false;
   }
   const p = memoryFilePath();
@@ -186,10 +188,10 @@ export function appendMemoryEntry(section: string, content: string): boolean {
     final = out.slice(0, Math.floor(MEMORY_MAX_LINES * 0.7)).concat(out.slice(-Math.floor(MEMORY_MAX_LINES * 0.3)));
   }
   try {
-    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.mkdirSync(path.dirname(p), { recursive: true, mode: PRIVATE_DIR_MODE });
     const tmp = `${p}.tmp`;
-    fs.writeFileSync(tmp, final.join("\n") + "\n", "utf-8");
-    fs.renameSync(tmp, p);
+    fs.writeFileSync(tmp, final.join("\n") + "\n", { encoding: "utf-8", mode: PRIVATE_FILE_MODE });
+    renameSyncRetry(tmp, p);
     logger.info(`memory: appended entry to "${target}"`);
     return true;
   } catch (err) {

@@ -48,7 +48,15 @@ for (const [name, tool] of tools) {
 }
 
 // ------------------------------------------------------------------ listing
+let listGap = 0;
+let listLast = performance.now();
+const listTicker = setInterval(() => { const t = performance.now(); listGap = Math.max(listGap, t - listLast); listLast = t; }, 5);
+const listStart = performance.now();
 const listed = await tools.get("list_claude_sessions").execute({});
+clearInterval(listTicker);
+// Audit B3/HANG-6: this call once stopped all of DSH for 4.3 s (six open transcripts, 2.5 GB).
+check(`listing this machine's sessions leaves the event loop free (longest gap ${Math.round(listGap)} ms, ${Math.round(performance.now() - listStart)} ms in all)`,
+  listGap < 500, `longest gap ${Math.round(listGap)} ms`);
 check("list returns a count and a summary",
   typeof listed.count === "number" && typeof listed.summary === "string", JSON.stringify(listed).slice(0, 160));
 
@@ -154,7 +162,7 @@ check("the listing always speaks about the queue, even when empty",
   ].join("\n") + "\n", "utf-8");
 
   const { readTranscriptForTest } = await import(join(ROOT, "lib/claude-peer.js"));
-  const state = readTranscriptForTest(file, 5);
+  const state = await readTranscriptForTest(file, 5);
 
   // THE bug: `remove` withdraws an item, so counting only enqueue/dequeue
   // reports every withdrawn message as still waiting. The real session measured
@@ -182,6 +190,111 @@ check("the listing always speaks about the queue, even when empty",
     `UTC slice is ${iso.slice(11, 16)}, local is ${expected} — they must differ off UTC`);
 
   rmSync(dir, { recursive: true, force: true });
+}
+
+// ------------------------------------------------------------------ the tail only (audit B3/HANG-6)
+// Transcripts reach half a gigabyte; reading one whole on the event loop stopped all of DSH for 4.3 s,
+// and the 539 MB one was past the longest string V8 makes, so it failed and its title and state were lost.
+// A sparse file the size of the biggest real one, with real lines only at its end: the tail read must
+// find them, keep the event loop free, and read far less than the file.
+{
+  const { truncateSync, appendFileSync } = await import("node:fs");
+  const { readTranscriptForTest, reviveFactsForTest } = await import(join(ROOT, "lib/claude-peer.js"));
+  const dir = join(process.env.TMPDIR ?? "/tmp", `peer-tail-${process.pid}`);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "huge.jsonl");
+  writeFileSync(file, "");
+  truncateSync(file, 600 * 1024 * 1024); // sparse: no disk used, no newline in it
+  const now = new Date().toISOString();
+  const pad = JSON.stringify({ type: "attachment", pad: "y".repeat(200 * 1024) });
+  appendFileSync(file, "\n" + [
+    JSON.stringify({ type: "user", cwd: "/tmp/huge", permissionMode: "acceptEdits", timestamp: now, message: { content: [{ type: "text", text: "第一句" }] } }),
+    JSON.stringify({ type: "custom-title", customTitle: "大会话" }),
+    JSON.stringify({ type: "ai-title", aiTitle: "generated" }),
+    JSON.stringify({ type: "queue-operation", operation: "enqueue", content: "等着的那条" }),
+    ...Array.from({ length: 8 }, () => pad),
+    JSON.stringify({ type: "assistant", timestamp: now, message: { content: [{ type: "text", text: "最后一句" }, { type: "tool_use", id: "t", name: "Bash", input: {} }] } }),
+  ].join("\n") + "\n");
+  let longest = 0;
+  let last = performance.now();
+  const ticker = setInterval(() => { const t = performance.now(); longest = Math.max(longest, t - last); last = t; }, 5);
+  const t0 = performance.now();
+  let state;
+  let error;
+  try {
+    state = await readTranscriptForTest(file, 2);
+  } catch (err) {
+    error = err;
+  }
+  const took = performance.now() - t0;
+  clearInterval(ticker);
+  check("a 600 MB transcript reads from its tail (the 539 MB one used to fail outright)",
+    error === undefined && state !== undefined, String(error));
+  check("...with the newest turns, the custom title and the queue",
+    state?.turns.map((t) => t.text).join("|") === "第一句|最后一句" && state?.title === "大会话"
+      && state?.queued.join("|") === "等着的那条", JSON.stringify(state));
+  check("...and the run state of its newest turn (a fresh tool call reads as running)", state?.running === true);
+  check(`...without holding up the event loop (longest gap ${Math.round(longest)} ms, ${Math.round(took)} ms in all)`,
+    longest < 250, `longest gap ${Math.round(longest)} ms`);
+  // Asked for more turns than there are: it reads on to TAIL_MAX_BYTES (16 MB), and stops there.
+  longest = 0;
+  last = performance.now();
+  const ticker2 = setInterval(() => { const t = performance.now(); longest = Math.max(longest, t - last); last = t; }, 5);
+  const deep = await readTranscriptForTest(file, 60);
+  clearInterval(ticker2);
+  check(`a read that goes the whole 16 MB still leaves the event loop free (longest gap ${Math.round(longest)} ms)`,
+    deep.turns.length === 2 && longest < 250, `${deep.turns.length} turns, gap ${Math.round(longest)} ms`);
+  const t1 = performance.now();
+  const again = await readTranscriptForTest(file, 2);
+  check("an unchanged transcript is not read again (cached by size and modification time)",
+    performance.now() - t1 < 50 && again.title === "大会话", `${Math.round(performance.now() - t1)} ms`);
+  const facts = await reviveFactsForTest(file);
+  check("the revive's scan finds mode and folder at the end of a huge transcript, never reading it whole",
+    facts.mode === "acceptEdits" && facts.cwd === "/tmp/huge", JSON.stringify(facts));
+  // G4 review: past the scan's 16 MB, "never recorded" would claim more than was read.
+  const noMode = join(dir, "no-mode.jsonl");
+  writeFileSync(noMode, "");
+  truncateSync(noMode, 20 * 1024 * 1024);
+  appendFileSync(noMode, "\n" + JSON.stringify({ type: "user", cwd: "/tmp/huge", timestamp: now }) + "\n");
+  const tailOnly = await reviveFactsForTest(noMode);
+  const { resolveReviveModeForTest } = await import(join(ROOT, "lib/claude-peer.js"));
+  const said = resolveReviveModeForTest("inherit", tailOnly.mode, tailOnly.partial === true);
+  check("a huge transcript with no mode in its last 16 MB says that much, not that the session never recorded one",
+    tailOnly.mode === undefined && tailOnly.partial === true && said.mode === "acceptEdits" && /最近的 16 MB 里没找到审批模式/.test(said.why) && !/没记录过/.test(said.why),
+    JSON.stringify({ tailOnly, said }));
+  // A stopped round stops the scan between chunks: nothing read past the first.
+  const stop = new AbortController();
+  stop.abort();
+  appendFileSync(file, JSON.stringify({ type: "last-prompt" }) + "\n"); // changed: not from the cache
+  const stopped = await readTranscriptForTest(file, 2, stop.signal);
+  check("a stopped round ends the tail read at once", stopped.turns.length === 0, JSON.stringify(stopped.turns));
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// send_to_claude_session waits at most QUICK_REPLY_MS, and a stop ends the wait at once (audit B3): a relay not
+// started yet sends nothing and reports nothing; one already started goes on and cannot be taken back.
+{
+  const peer = await import(join(ROOT, "lib/claude-peer.js"));
+  const never = new Promise(() => {});
+  const stop = new AbortController();
+  const reports = [];
+  setTimeout(() => stop.abort(), 20);
+  const t0 = Date.now();
+  const before = await peer.settleOrBackground(never, { quickMs: 60_000, label: () => "网站", dormant: () => undefined, started: () => false, signal: stop.signal, report: async (t) => { reports.push(t); } });
+  check("a stop while the session is still being found ends the wait at once and sends nothing",
+    Date.now() - t0 < 1000 && before.ok === false && before.stopped === true && /没有转过去/.test(before.summary), JSON.stringify(before));
+  const stop2 = new AbortController();
+  stop2.abort();
+  let finish;
+  const slow = new Promise((resolve) => { finish = resolve; });
+  const after = await peer.settleOrBackground(slow, { quickMs: 60_000, label: "网站", dormant: false, started: () => true, signal: stop2.signal, report: async (t) => { reports.push(t); } });
+  check("a stop after the relay started says it cannot be taken back", after.ok === false && /收不回来/.test(after.summary), JSON.stringify(after));
+  finish({ ok: false, summary: "会话没回应" });
+  await new Promise((r) => setTimeout(r, 20));
+  check("...and its outcome still reaches the owner", reports.length === 1 && /没送到/.test(reports[0]), JSON.stringify(reports));
+  const unknown = await peer.settleOrBackground(never, { quickMs: 10, label: () => "网站", dormant: () => undefined });
+  check("still looking for the session when the quick window ends: the bot is told not to wait",
+    unknown.backgrounded === true && /还在找/.test(unknown.summary), JSON.stringify(unknown));
 }
 
 // ------------------------------------------------------- refusal before spawn
@@ -376,10 +489,10 @@ check("delivery success is detected with an anchored match, not a substring",
   ].join("\n") + "\n");
 
   check("a relay-helper transcript is recognised as ours",
-    peerMod.isRelayHelperTranscriptForTest(helper) === true,
+    (await peerMod.isRelayHelperTranscriptForTest(helper)) === true,
     "every relay leaves one; 32 had piled up and five were crowding the user's own sessions out");
   check("a real conversation is not mistaken for ours",
-    peerMod.isRelayHelperTranscriptForTest(real) === false);
+    (await peerMod.isRelayHelperTranscriptForTest(real)) === false);
   rmSync(tmp, { recursive: true, force: true });
 
   const listing = await tools.get("list_claude_sessions").execute({});
@@ -412,15 +525,25 @@ check("delivery success is detected with an anchored match, not a substring",
   check("a revive reply says how to hand the session back",
     /claude attach \$\{(shortId|job)\}/.test(src) && /claude stop \$\{(shortId|job)\}/.test(src),
     "without these the user hits 'Claude Code crashed' with no idea why");
-  check("the tool description warns the model to pass those on",
-    /cannot be opened in the desktop app/.test(src) && /pass them on to the/.test(src));
+  // The revive finishes in the background, so the bot never sees that reply: the owner gets one
+  // sentence from backgroundReport, and the bot's copy of it keeps the commands (detail).
+  check("the tool description still says a woken session locks the desktop app",
+    /cannot be opened in the desktop app/.test(src) && /via === "revive"\) \{\s*return withDetail\(`Claude 会话「\$\{label\}」当时没开着/.test(src));
   check("the revive waits for the peer to register before relaying",
     /REVIVE_REGISTER_TIMEOUT_MS/.test(src) && /listSessions\(\)\.find/.test(src),
     "registration lags the command returning; relaying early fails as 'not reachable'");
   check("the old headless path survives, but only as a fallback",
     /fallback: run the turn headlessly/.test(src)
-    && /"-p", body, "--resume", target\.sessionId, "--permission-mode", mode/.test(src),
+    && /"-p", `\$\{RELAYED_LINE\}\\n\\n\$\{body\}`, "--resume", target\.sessionId, "--permission-mode", headless/.test(src),
     "an older CLI without --bg still has to work");
+  // C5: the fallback says the text was relayed and never runs above the default mode.
+  check("the fallback is capped at the default mode (plan stays plan)",
+    peer.fallbackMode("bypassPermissions") === "manual" && peer.fallbackMode("acceptEdits") === "manual"
+    && peer.fallbackMode("auto") === "manual" && peer.fallbackMode(undefined) === "manual"
+    && peer.fallbackMode("plan") === "plan");
+  check("the fallback's text says it was relayed by the WeChat bot",
+    /Relayed by the WeChat bot/.test(peer.RELAYED_LINE) && /微信 bot 转述/.test(peer.RELAYED_LINE)
+    && /const headless = fallbackMode\(mode\)/.test(src));
 
   // The mode decision, on real inputs rather than by grep.
   const modeOf = (configured, recorded) => peer.resolveReviveModeForTest(configured, recorded);
@@ -455,11 +578,12 @@ check("delivery success is detected with an anchored match, not a substring",
     JSON.stringify({ type: "attachment", pad: filler }),   // pushes both out of a 64KB tail
     JSON.stringify({ type: "last-prompt" }),
   ].join("\n") + "\n");
-  const facts = peer.reviveFactsForTest(f);
+  const facts = await peer.reviveFactsForTest(f);
   check("the backwards scan grows past 64KB to find the mode",
     facts.mode === "auto", JSON.stringify(facts));
   check("...and finds the cwd a fixed tail window would have missed",
     facts.cwd === "/tmp/the/real/place", JSON.stringify(facts));
+  check("...and a transcript read whole is not called partial (so \"never recorded\" stays true there)", facts.partial === undefined, JSON.stringify(facts));
   rmSync(tmp, { recursive: true, force: true });
 }
 
@@ -509,14 +633,19 @@ check("a stale CLI is named as such, with the fix",
   && /claude update/.test(src),
   "a 400 in a WeChat reply is not something to interpret from a phone");
 
-check("a resume gets a longer ceiling than a relay",
-  /RESUME_TIMEOUT_MS = 300_000/.test(src) && /RESUME_TIMEOUT_MS\)/.test(src),
-  "replaying a long transcript takes minutes; the relay's 120s would call that a failure");
+check("a resume gets a longer ceiling than a relay (it runs in the background)",
+  /RESUME_TIMEOUT_MS = 2 \* 3_600_000/.test(src) && /RESUME_TIMEOUT_MS,?\s*\)/.test(src)
+    && /REVIVE_COMMAND_TIMEOUT_MS,?\s*\)/.test(src),
+  "300 s killed real work half-done while the bot sat blocked on it");
 // The dormant scan must not read whole transcripts: a machine easily keeps
 // dozens of them, hundreds of MB in all, and the roster is rebuilt on every resolve.
 check("the dormant scan reads only a tail, not whole transcripts",
-  /META_TAIL_BYTES = 64 \* 1024/.test(src) && /fs\.readSync\(/.test(src),
-  "readTail reads the file whole — fine for 2 live sessions, hopeless for hundreds of MB");
+  /META_TAIL_BYTES = 64 \* 1024/.test(src) && /scanBackwards\(file, META_TAIL_RETRY_BYTES/.test(src),
+  "a machine keeps hundreds of MB of transcripts; the roster is rebuilt on every resolve");
+check("no transcript is ever read whole, or blocking (audit B3)",
+  !/readFileSync\(file/.test(src) && !/fs\.readSync\(/.test(src) && /TAIL_MAX_BYTES = 16 \* 1024 \* 1024/.test(src)
+    && /REVIVE_SCAN_MAX_BYTES = 16 \* 1024 \* 1024/.test(src),
+  "readTail and reviveFacts must stay bounded and asynchronous");
 check("the dormant list is capped and newest-first",
   /DORMANT_LIMIT = 8/.test(src) && /found\.sort\(\(a, b\) => b\.mtime - a\.mtime\)/.test(src));
 // A closed session reported as running would be sent to over the socket, which

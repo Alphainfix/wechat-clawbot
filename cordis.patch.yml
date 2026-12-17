@@ -10,7 +10,7 @@
         allowFrom: []
         sessionId: 'wechat-main'
         forwardQuestions: false
-        approvalTimeoutMs: 0
+        approvalTimeoutMs: 600000
         logLevel: 'info'
 
     # dsh-schedule: the DSH official reminder plugin. The WeChat agent uses

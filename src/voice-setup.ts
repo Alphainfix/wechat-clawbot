@@ -16,6 +16,17 @@
  * failed, and what to do — in a message of its own, since a download outlives
  * the turn that started it.
  *
+ * Local only (audit A1). DSH 0.3's bundle also brings DeepSeek's cloud
+ * recognition and picks by an automatic order with it first, so on a machine
+ * with a DeepSeek key the web page's microphone would send recordings out. The
+ * consent says audio stays on the computer, so once the owner said yes, DSH's
+ * own pick is pinned to the recognizer on this machine (`configure`). A
+ * recognizer the owner chose in DSH themselves is theirs: never changed here,
+ * and said as it is (it uploads, and costs money on their own account). A
+ * bundle that was on already (by hand, or through the bot on DSH 0.2.2) is
+ * pinned the same way when the owner asks for voice. WeChat voice names the
+ * local recognizer in every request whatever DSH picks (voice.ts).
+ *
  * Everything here feature-detects: both services are DSH's, the speech one is
  * marked experimental, and a DSH without them just gets the by-hand steps.
  */
@@ -25,7 +36,7 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 import type { ClawbotConfig } from "./config.js";
 import type { ResolvedWeixinAccount } from "./ilink/auth/accounts.js";
 import { logger } from "./ilink/util/logger.js";
-import type { OwnerAnswer } from "./mac-calendar.js";
+import { DEFERRED_WHY, type OwnerAnswer } from "./mac-calendar.js";
 import {
   hostSpeechStatus, sharedSpeechHelper, voicePlatformSupported, VOICE_SETUP_PHRASE,
   type HostSpeech, type HostSpeechStatus,
@@ -47,8 +58,11 @@ export type VoiceStatus = {
   /** What a voice message without WeChat's text would be transcribed with right now; null: nothing. */
   engine: "dsh" | "mac" | null;
   host: HostSpeechStatus;
-  /** This Mac's own on-device transcription. unsupported: not a Mac on macOS 26 or later. */
-  mac: "ready" | "unavailable" | "unsupported";
+  /**
+   * This Mac's own on-device transcription. unsupported: not a Mac on macOS 26 or later. off: not asked,
+   * the plugin's switch is off (asking compiles the speech helper, client tests B2).
+   */
+  mac: "ready" | "unavailable" | "unsupported" | "off";
   /** The plugin's own switch (voiceTranscribe). */
   on: boolean;
 };
@@ -60,7 +74,8 @@ export type VoiceSetupDeps = {
   getAccount: () => ResolvedWeixinAccount | null;
   activeSender: () => string | undefined;
   /** Ask the owner on WeChat and wait for the answer (bridge.askOwner). */
-  askOwner: (question: string, signal?: AbortSignal) => Promise<OwnerAnswer>;
+  /** `what`: the thing in a few words, for the line the owner gets instead when nobody is chatting (deferred). */
+  askOwner: (question: string, signal?: AbortSignal, what?: string) => Promise<OwnerAnswer>;
   /** Tell the owner something later, outside any turn. */
   tellOwner: (text: string) => Promise<void>;
   /** Tests: how often to look at the download, how long to wait for the service to appear, and this Mac's readiness. */
@@ -103,23 +118,38 @@ async function macReadiness(language: string): Promise<VoiceStatus["mac"]> {
 /** Where voice stands on this machine right now. */
 export async function voiceStatus(deps: Pick<VoiceSetupDeps, "ctx" | "config" | "macReady">): Promise<VoiceStatus> {
   const host = hostSpeechStatus(hostSpeech(deps.ctx));
-  const mac = await (deps.macReady ?? (() => macReadiness(deps.config.voiceLanguage || "zh-CN")))();
   const on = deps.config.voiceTranscribe !== false;
-  return { engine: !on ? null : host.state === "ready" ? "dsh" : mac === "ready" ? "mac" : null, host, mac, on };
+  // Switched off, nothing would be transcribed: the helper is not asked (on a Mac that builds it with swiftc,
+  // and xcrun may offer to install the command line tools).
+  if (!on) return { engine: null, host, mac: "off", on };
+  const mac = await (deps.macReady ?? (() => macReadiness(deps.config.voiceLanguage || "zh-CN")))();
+  return { engine: host.state === "ready" ? "dsh" : mac === "ready" ? "mac" : null, host, mac, on };
+}
+
+/**
+ * What a cloud recognizer the owner chose in DSH means, said as it is (audit A1: it uploads, and it costs money):
+ * the recording leaves the computer, and each one is paid for on their own account with that service.
+ * `who`: 你 when the bot says it to the owner, 用户 in what the bot is told.
+ */
+function cloudTerms(name: string, who: "你" | "用户"): string {
+  return `云端识别，是${who}在 DSH 里自己选的：语音会上传到 ${name} 转成文字，要花钱，费用记在${who}自己的 ${name} 账上`;
 }
 
 /** One line on where voice stands, for the bot to pass on. */
 export function describeVoice(status: VoiceStatus): string {
   if (!status.on) return "插件里的「语音没带文字时在本机转写」开关关着，所以听不了没带文字的语音。";
   if (status.engine === "dsh") {
-    return `能听语音：用的是 DSH 的「语音输入」（${status.host.state === "absent" ? "" : status.host.name}，${status.host.state !== "absent" && !status.host.local ? "云端" : "在这台电脑上运行"}）。`;
+    if (status.host.state !== "absent" && !status.host.local) {
+      return `能听语音：用的是 DSH 的「语音输入」（${status.host.name}，${cloudTerms(status.host.name, "你")}）。`;
+    }
+    return `能听语音：用的是 DSH 的「语音输入」（${status.host.state === "absent" ? "" : status.host.name}，在这台电脑上运行，语音不上传）。`;
   }
   const hostLine = status.host.state === "absent"
     ? "DSH 的「语音输入」没开"
     : status.host.state === "preparing"
       ? "DSH 的「语音输入」开着，语音识别模型正在下载或加载"
       : status.host.state === "failed"
-        ? `DSH 的「语音输入」开着，但模型没准备成${status.host.message ? `（${status.host.message}）` : ""}`
+        ? `DSH 的「语音输入」开着，但模型没准备成${failureNote(status.host.message)}`
         : "DSH 的「语音输入」开着，但语音识别模型还没下载";
   if (status.engine === "mac") return `能听语音：用的是这台 Mac 自带的转写（${hostLine}；打开它一般更准，中英文夹着说也认得更好）。`;
   return `还听不了没带文字的语音：${hostLine}${status.mac === "unsupported" ? "" : "，这台 Mac 自带的转写也用不了"}。`;
@@ -147,6 +177,30 @@ export function consentQuestion(host: HostSpeechStatus): string {
     ].join("\n");
   }
   return "DSH 的「语音输入」已经开着，但语音识别模型还没下载好。要我现在下载吗？约 240 MB，只下一次，下好后语音就在这台电脑上转成文字，不上传。回「好」就开始，回别的我就不动。";
+}
+
+/**
+ * Why DSH's speech model is not ready, in words the owner reads (audit B7): DSH gives an English
+ * message ("fetch failed", "ENOSPC: no space left on device"), which stays in the log only.
+ * Empty when there is nothing to say.
+ */
+export function speechFailureWords(message: string | undefined): string {
+  const m = (message ?? "").toLowerCase();
+  if (m.trim() === "") return "";
+  if (/enospc|no space|disk full/.test(m)) return "磁盘空间不够";
+  if (/eacces|eperm|permission|read-only/.test(m)) return "模型文件夹写不进去";
+  if (/checksum|hash|sha|integrity|corrupt/.test(m)) return "下载的文件没通过校验";
+  if (/\b404\b|not found|no such model/.test(m)) return "下载源上找不到这个模型";
+  if (/enotfound|eai_again|econnrefused|econnreset|etimedout|timeout|timed out|network|fetch failed|socket|tls|certificate/.test(m)) {
+    return "下载时网络不通";
+  }
+  return "DSH 没说清原因";
+}
+
+/** The same in brackets, ready to follow 「没准备成」; empty when there is nothing to say. */
+function failureNote(message: string | undefined): string {
+  const words = speechFailureWords(message);
+  return words === "" ? "" : `（${words}）`;
 }
 
 function megabytes(bytes: number): string {
@@ -190,7 +244,7 @@ function watchPreparation(deps: VoiceSetupDeps): void {
         if (host.state === "failed") {
           logger.warn(`voice-setup: DSH's ${host.name} did not get ready (${host.message ?? "no reason given"})`);
           await deps.tellOwner(
-            `语音识别模型没准备成${host.message ? `（${host.message}）` : ""}。再跟我说一次「${VOICE_SETUP_PHRASE}」可以重试；`
+            `语音识别模型没准备成${failureNote(host.message)}。再跟我说一次「${VOICE_SETUP_PHRASE}」可以重试；`
             + "也可以在电脑的 DSH 网页里点「插件」→「语音输入」，换一个下载源再试。",
           );
           return;
@@ -207,6 +261,33 @@ function watchPreparation(deps: VoiceSetupDeps): void {
     }
   })();
 }
+
+/**
+ * After the owner's yes: when DSH picks a recognizer by itself (0.3's automatic order, DeepSeek's cloud one
+ * first), make its pick the one on this machine, so the web page's microphone keeps the consent's word too.
+ * A pick the owner made stays. False only when the pin was due and failed; nothing else depends on it.
+ */
+async function pinLocal(deps: Pick<VoiceSetupDeps, "ctx">): Promise<"pinned" | "unchanged" | "failed"> {
+  const speech = hostSpeech(deps.ctx);
+  const host = hostSpeechStatus(speech);
+  if (speech === undefined || host.state === "absent" || host.automatic !== true || !host.local) return "unchanged";
+  if (typeof speech.configure !== "function") return "failed";
+  try {
+    await speech.configure({ providerId: host.providerId });
+    logger.info(`voice-setup: DSH's speech recognition now uses ${host.name} on this machine (it picked by its own order, the cloud first)`);
+    return "pinned";
+  } catch (err) {
+    logger.warn(`voice-setup: could not make ${host.name} DSH's pick (${String((err as Error).message ?? err).slice(0, 160)}); WeChat voice still goes to it by name`);
+    return "failed";
+  }
+}
+
+/** Said with the result when the pin failed: the web page's microphone may use DSH's cloud pick. */
+const PIN_FAILED = "另外：没能把 DSH 的语音识别设成只用本机的，微信语音照样只在这台电脑上转；"
+  + "DSH 网页上的麦克风可能会先用云端识别（录音会上传、要花钱），要只用本机的，请用户在 DSH 网页的「插件」→「语音输入」里选 SenseVoice。";
+
+/** Said when voice was on already and DSH's own pick was just pinned to this machine (the web page's microphone follows). */
+const PINNED_NOW = "另外：DSH 自己原来是按默认顺序挑识别的（云端优先），刚才设成了只用本机的，网页上的麦克风也不再上传录音。";
 
 /** Only the owner changes this machine; the desktop (no WeChat sender) is the owner too. */
 function notOwner(deps: Pick<VoiceSetupDeps, "getAccount" | "activeSender">): string | undefined {
@@ -228,12 +309,23 @@ export async function enableVoiceInput(deps: VoiceSetupDeps, signal?: AbortSigna
   const refused = notOwner(deps);
   if (refused !== undefined) return { ok: false, summary: refused };
   let host = hostSpeechStatus(hostSpeech(deps.ctx));
-  if (host.state === "ready") {
-    return { ok: true, summary: `DSH 的「语音输入」已经可以用了（${host.name}），不用再设置。让用户直接发语音试试。` };
+  // A cloud recognizer the owner picked in DSH themselves: theirs to change, not the bot's; said as it is.
+  if (host.state !== "absent" && !host.local) {
+    return host.state === "ready"
+      ? { ok: true, summary: `能听语音：DSH 的「语音输入」用的是${cloudTerms(host.name, "用户")}。这两点要照实告诉用户。要只在这台电脑上转、不花钱，请用户在 DSH 网页的「插件」→「语音输入」里改选本机的识别。` }
+      : { ok: false, summary: `DSH 的「语音输入」选的是${cloudTerms(host.name, "用户")}；它现在用不了${failureNote(host.message)}。请用户在 DSH 网页的「插件」→「语音输入」里看一下：登录那个服务，或者改选本机的识别（在这台电脑上转，不上传，不花钱）。什么都没改。` };
   }
-  if (host.state === "preparing") {
+  // On already (by hand, or through the bot on DSH 0.2.2 before an upgrade to 0.3): DSH may still pick by its own
+  // order, the cloud first, for the web page's microphone (G4 review). Voice on this computer is what the owner
+  // asked for: the same pin as after a yes, and said either way.
+  if (host.state === "ready" || host.state === "preparing") {
+    const pinned = await pinLocal(deps);
+    const pinNote = pinned === "pinned" ? PINNED_NOW : pinned === "failed" ? PIN_FAILED : "";
+    if (host.state === "ready") {
+      return { ok: true, summary: `DSH 的「语音输入」已经可以用了（${host.name}），不用再设置。让用户直接发语音试试。${pinNote}` };
+    }
     watchPreparation(deps);
-    return { ok: true, summary: `语音识别模型正在下载或加载${progress(host)}，好了会有一条消息告诉用户。在那之前发的语音还听不了。` };
+    return { ok: true, summary: `语音识别模型正在下载或加载${progress(host)}，好了会有一条消息告诉用户。在那之前发的语音还听不了。${pinNote}` };
   }
 
   // Find out whether it can be done at all before asking whether it should be.
@@ -242,7 +334,8 @@ export async function enableVoiceInput(deps: VoiceSetupDeps, signal?: AbortSigna
     return { ok: false, summary: `这个版本的 DSH 不让我替用户打开插件，得用户自己来：${VOICE_BY_HAND}。弄好后再发语音就行。` };
   }
 
-  const answer = await deps.askOwner(consentQuestion(host), signal);
+  const answer = await deps.askOwner(consentQuestion(host), signal, "打开 DSH 的「语音输入」（要下载一个语音识别模型）");
+  if (answer.status === "deferred") return { ok: false, summary: `没有打开语音输入：${DEFERRED_WHY}。什么都没改。` };
   if (answer.status !== "answered") {
     const why = answer.status === "undelivered"
       ? `问题没发出去（${answer.detail ?? "原因不明"}）`
@@ -282,25 +375,27 @@ export async function enableVoiceInput(deps: VoiceSetupDeps, signal?: AbortSigna
     }
   }
 
+  // The owner said yes to audio staying on this computer: DSH's own pick follows (A1).
+  const pinNote = await pinLocal(deps) === "failed" ? PIN_FAILED : "";
   if (host.state === "ready") {
-    return { ok: true, summary: "已经打开，模型以前就下载过，语音识别现在就能用。让用户发一条语音试试。" };
+    return { ok: true, summary: `已经打开，模型以前就下载过，语音识别现在就能用。让用户发一条语音试试。${pinNote}` };
   }
   if (host.state === "unprepared" || host.state === "failed") {
     const speech = hostSpeech(deps.ctx);
     if (speech === undefined || typeof speech.prepare !== "function") {
-      return { ok: true, summary: "「语音输入」已经打开，但模型要用户自己点一下才会下载：在电脑的 DSH 网页里点「插件」→「语音输入」→「下载并准备」。" };
+      return { ok: true, summary: `「语音输入」已经打开，但模型要用户自己点一下才会下载：在电脑的 DSH 网页里点「插件」→「语音输入」→「下载并准备」。${pinNote}` };
     }
     try {
       speech.prepare(host.providerId);
     } catch (err) {
       const detail = String((err as Error).message ?? err).slice(0, 160);
       logger.warn(`voice-setup: could not start the model's download (${detail})`);
-      return { ok: false, summary: `「语音输入」已经打开，但模型的下载没能开始（${detail}）。请用户在电脑的 DSH 网页里点「插件」→「语音输入」→「下载并准备」。` };
+      return { ok: false, summary: `「语音输入」已经打开，但模型的下载没能开始（${detail}）。请用户在电脑的 DSH 网页里点「插件」→「语音输入」→「下载并准备」。${pinNote}` };
     }
     logger.info(`voice-setup: started the download of DSH's ${host.name}`);
   }
   watchPreparation(deps);
-  return { ok: true, summary: "已经打开，语音识别模型正在下载（约 240 MB）。下载好了会有一条消息告诉用户；在那之前发的语音我还听不了。告诉用户这两点，不要说已经能听语音了。" };
+  return { ok: true, summary: `已经打开，语音识别模型正在下载（约 240 MB）。下载好了会有一条消息告诉用户；在那之前发的语音我还听不了。告诉用户这两点，不要说已经能听语音了。${pinNote}` };
 }
 
 const SUMMARY_SCHEMA = {
@@ -349,8 +444,8 @@ export async function logVoiceSetup(deps: Pick<VoiceSetupDeps, "ctx" | "config" 
     const can = manager !== undefined && typeof manager.setBundleEnabled === "function";
     const host = status.host.state === "absent" ? "not switched on" : `${status.host.name} ${status.host.phase}`;
     logger.info(
-      `voice: without WeChat's transcript -> ${status.engine === "dsh" ? "DSH's speech recognition" : status.engine === "mac" ? "this Mac's own models" : "nothing can transcribe"}`
-      + ` (DSH 语音输入: ${host}; this Mac: ${status.mac}; the bot ${can ? "can" : "cannot"} switch 语音输入 on)`,
+      `voice: without WeChat's transcript -> ${status.engine === "dsh" ? "DSH's speech recognition" : status.engine === "mac" ? "this Mac's own models" : status.on ? "nothing can transcribe" : "nothing, the plugin's switch is off"}`
+      + ` (DSH 语音输入: ${host}; this machine: ${status.mac}; the bot ${can ? "can" : "cannot"} switch 语音输入 on)`,
     );
   } catch (err) {
     logger.warn(`voice: could not read the voice setup: ${String((err as Error).message ?? err).slice(0, 160)}`);

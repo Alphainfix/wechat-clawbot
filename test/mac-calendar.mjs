@@ -142,6 +142,36 @@ if (undecided(status.reminders)) {
   check("Foundation: a bare wall clock is taken in the owner's zone (on to the permission check); in the repeated hour it is the second instant",
     wall.code === "reminders_not_authorized" && bareRepeated.code === "ambiguous", `${JSON.stringify(wall)} ${JSON.stringify(bareRepeated)}`);
 }
+// Invitations go through EventKit's undocumented attendee calls: check, without any permission and on
+// events that are never saved, that this macOS still has them and that EventKit reads back what was added.
+const ic = await helper.call({ cmd: "invitecheck" }, 30_000);
+check("EventKit: everything inviting uses is there on this macOS (no permission needed)",
+  ic.ok === true && Array.isArray(ic.missing) && ic.missing.length === 0 && status.invite === "supported", `${JSON.stringify(ic)} ${JSON.stringify(status)}`);
+const it = await helper.call({ cmd: "invitetest", cases: [
+  { name: "two", people: [{ email: "alice@example.org", name: "Alice A" }, { email: "bob@example.net" }] },
+  { name: "bad and twice", people: [{ email: "not-an-address" }, { email: "x@y.org" }, { email: "X@y.org" }, { email: "a@b.c, d@e.f" }] },
+  { name: "not round-trip", people: [{ email: "a?b@x.test" }, { email: "a%41@x.test" }, { email: "ok+tag@x.test", name: "Line\nBreak" }] },
+] }, 30_000);
+const ir = Object.fromEntries((it.results ?? []).map((x) => [x.name, x]));
+const two = (ir.two?.people ?? []).map((p) => `${p.name ?? ""}<${p.email}>${p.isMe ? "!" : ""}`).sort();
+check("EventKit: attendees made the way Calendar.app makes them read back with their names and addresses, none of them the owner",
+  JSON.stringify(two) === JSON.stringify(["<bob@example.net>", "Alice A<alice@example.org>"]) && (ir.two?.people ?? []).every((p) => p.schedule === "none"),
+  JSON.stringify(ir.two));
+check("EventKit: a malformed address is refused by its index (never echoed), and an address is added once",
+  JSON.stringify((ir["bad and twice"]?.invalid ?? []).map((x) => x.index)) === "[0,3]" && (ir["bad and twice"]?.people ?? []).length === 1,
+  JSON.stringify(ir["bad and twice"]));
+check("EventKit: an address a mailto: URL would read differently (? %) is refused; a name keeps to one line",
+  JSON.stringify((ir["not round-trip"]?.invalid ?? []).map((x) => x.index)) === "[0,1]"
+    && ir["not round-trip"]?.people?.[0]?.email === "ok+tag@x.test" && ir["not round-trip"]?.people?.[0]?.name === "Line Break",
+  JSON.stringify(ir["not round-trip"]));
+check("every answer says the helper's protocol (so an older build is noticed from any command)", it.protocol === HELPER_PROTOCOL && ic.protocol === HELPER_PROTOCOL);
+if (undecided(status.authorization)) {
+  const inv = await helper.call({ cmd: "invite", check: true, calendarId: "none", fields: { title: "t", start: "2030-06-15 19:30" },
+    people: [{ email: "someone@example.net" }] }, 30_000);
+  check("without the permission, invite says not_authorized instead of touching anything", inv.ok === false && inv.code === "not_authorized", JSON.stringify(inv));
+  const detail = await helper.call({ cmd: "eventDetail", eventId: "none" }, 30_000);
+  check("…and so does eventDetail", detail.ok === false && detail.code === "not_authorized", JSON.stringify(detail));
+}
 const plistText = readFileSync(join(app, "Contents", "Info.plist"), "utf-8");
 check("the Reminders prompt has its explanation", /NSRemindersFullAccessUsageDescription/.test(plistText) && /NSRemindersUsageDescription/.test(plistText));
 

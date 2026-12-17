@@ -3,3 +3,4 @@ lib/
 *.tgz
 qrcode-login.png
 .DS_Store
+.tmp/

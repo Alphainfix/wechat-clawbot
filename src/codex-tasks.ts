@@ -8,7 +8,7 @@
  * task is one Codex thread: the first run starts it, each message_task resumes
  * it (`codex exec … resume <thread>`), and it stays in ~/.codex/sessions.
  *
- * Permissions, the owner's choice (11-22): 「approve for me」, the CLI's
+ * Permissions, the owner's choice: 「approve for me」, the CLI's
  * `--approve-for-me` — the workspace-write sandbox (it writes only in the
  * task's folder) and approval requests go to Codex's automatic review instead
  * of a person (nobody is there to answer). A resume gets the same flag: it is
@@ -16,16 +16,18 @@
  *
  * Each run is detached (a process group of its own, its output in files), so
  * a DSH restart does not stop it, and the plugin picks it up again on start
- * (by pid, checked against its command line). A run's end is the report:
+ * (by pid, checked against its command line: proc-info.ts). A run's end is the report:
  * Codex is asked to end with one line 「状态：完成 / 要你决定 / 没做成」, and
  * its last message (`-o`) is what the owner reads.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
 import { findCodexBinary } from "./codex-rpc.js";
 import { logger } from "./ilink/util/logger.js";
+import { launchSpec } from "./launch.js";
+import { commandLineNames } from "./proc-info.js";
 
 /** One `codex exec` of a task: the first starts its thread, each later one resumes it. */
 export type CodexRun = {
@@ -124,11 +126,16 @@ export function startCodexRun(opts: {
     outFd = fs.openSync(files.events, "a", 0o600);
     errFd = fs.openSync(files.err, "a", 0o600);
     const bin = findCodexBinary(opts.binary);
-    const child = spawn(bin, codexArgs({ cwd: opts.cwd, last: files.last, threadId: opts.threadId, model: opts.model, effort: opts.effort }), {
+    // On Windows npm's codex.cmd, or the bin\codex.js findCodexBinary picks there, cannot be
+    // started as it is: launch.ts runs the JS entry with this Node (never through cmd.exe).
+    const spec = launchSpec(bin, codexArgs({ cwd: opts.cwd, last: files.last, threadId: opts.threadId, model: opts.model, effort: opts.effort }), codexEnv());
+    const child = spawn(spec.command, spec.args, {
       cwd: opts.cwd,
       detached: true,
       stdio: [inFd, outFd, errFd],
-      env: codexEnv(),
+      env: spec.env,
+      // A dsh web started without a console would otherwise open one per run (ignored off Windows).
+      windowsHide: true,
     });
     const listeners: Array<(exit: number | null) => void> = [];
     let ended: number | null | undefined;
@@ -143,7 +150,15 @@ export function startCodexRun(opts: {
     });
     child.unref();
     if (child.pid === undefined) return { ok: false, message: `Codex 没起来（${bin}）` };
-    const run: CodexRun = { n: opts.n, pid: child.pid, startedAt: Date.now() };
+    // Ours until its exit is seen: that pid cannot belong to another program before then.
+    const pid = child.pid;
+    liveRuns().set(pid, files.last);
+    const forget = (): void => {
+      if (liveRuns().get(pid) === files.last) liveRuns().delete(pid);
+    };
+    child.once("exit", forget);
+    child.once("error", forget);
+    const run: CodexRun = { n: opts.n, pid, startedAt: Date.now() };
     logger.info(`codex task: run ${opts.n} started (pid ${child.pid}) in ${opts.cwd}${opts.threadId === undefined ? "" : `, resuming ${opts.threadId}`}`);
     return {
       ok: true,
@@ -165,27 +180,71 @@ export function startCodexRun(opts: {
 }
 
 /**
- * Whether a run's process is still that run (after a restart the pid may have
- * been reused): alive, and its command line names this run's output file.
+ * Runs this process started whose end it has not seen yet, by pid (the value is
+ * the run's output file). Such a pid cannot have gone to another program: until
+ * Node has seen the exit it still holds the process (Windows does not hand out
+ * a pid while a handle to it is open; elsewhere the child is not yet reaped).
+ * Process-wide, so a reloaded plugin knows the runs the old one started.
  */
-export function runAlive(pid: number | undefined, last: string): boolean {
+const LIVE_RUNS = Symbol.for("clawbot.codex-live-runs");
+function liveRuns(): Map<number, string> {
+  const g = globalThis as unknown as Record<symbol, Map<number, string> | undefined>;
+  return (g[LIVE_RUNS] ??= new Map<number, string>());
+}
+
+/** Whether this process started that run and has not seen it end: its exit reports it (tasks.ts). */
+export function startedHere(pid: number | undefined, last: string): boolean {
+  return pid !== undefined && liveRuns().get(pid) === last;
+}
+
+/** Whether a process with this pid exists (EPERM: it does, it is not ours to signal). */
+export function pidExists(pid: number | undefined): boolean {
   if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 1) return false;
   try {
     process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-  try {
-    const args = execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf-8", timeout: 3000 });
-    return args.includes(last);
-  } catch {
-    return false;
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
-/** Stop a run (cancel_task): its whole process group, TERM then KILL. */
-export function stopRun(pid: number | undefined): boolean {
+/** What a run's pid is now: the run itself, another program, gone, or unknown (could not tell). */
+export type RunCheck = "same" | "other" | "gone" | "unknown";
+
+/**
+ * Whether a run's process is still that run (after a restart the pid may have
+ * gone to another program): one this process started and has not seen end, or
+ * a live process whose command line names this run's output file. Windows
+ * answers in about a second (PowerShell), so the watch asks it only now and then.
+ */
+export async function checkRun(pid: number | undefined, last: string, platform: NodeJS.Platform = process.platform): Promise<RunCheck> {
+  if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 1) return "gone";
+  if (liveRuns().get(pid) === last) return "same";
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    // Not ours to signal: another user's program, never a run this user started.
+    return (err as NodeJS.ErrnoException).code === "EPERM" ? "other" : "gone";
+  }
+  return commandLineNames(pid, last, platform);
+}
+
+/** Stop the process at `pid` and what it started: its whole process group, TERM then KILL. Check first (stopRunChecked). */
+export function stopRun(pid: number | undefined, platform: NodeJS.Platform = process.platform): boolean {
   if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 1) return false;
+  if (platform === "win32") {
+    // No process groups on Windows: taskkill /T ends the run's whole tree (npm's codex.js starts
+    // codex.exe, which starts its own helpers); a plain kill would end only the first of them.
+    try {
+      const taskkill = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+      const child = spawn(taskkill, ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+      child.on("error", (err) => logger.warn(`codex task: could not stop pid ${pid}: ${String(err).slice(0, 160)}`));
+      child.unref();
+      return true;
+    } catch {
+      return false;
+    }
+  }
   try {
     process.kill(-pid, "SIGTERM");
   } catch {
@@ -196,6 +255,19 @@ export function stopRun(pid: number | undefined): boolean {
   }, 5000);
   timer.unref?.();
   return true;
+}
+
+/**
+ * Stop a run (cancel_task), only once its pid is known to be that run: after a
+ * DSH restart the pid may belong to another program by now, and taskkill /T
+ * would end that program and all it started. "ended": it was not running any
+ * more; "unsure": that could not be told, so nothing was stopped.
+ */
+export async function stopRunChecked(pid: number | undefined, last: string, platform: NodeJS.Platform = process.platform): Promise<"stopped" | "ended" | "unsure"> {
+  const now = await checkRun(pid, last, platform);
+  if (now === "unknown") return "unsure";
+  if (now !== "same") return "ended";
+  return stopRun(pid, platform) ? "stopped" : "ended";
 }
 
 /** What a run's event file says. */

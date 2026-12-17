@@ -14,18 +14,23 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 import type { Context } from "@deepseek-ai/cordis";
 import type { ImageBlock } from "@deepseek-ai/dsh-llm/types";
 
+import { defaultSessionCwd } from "./config.js";
 import type { ClawbotConfig } from "./config.js";
-import type { WechatBridge } from "./bridge.js";
+import type { WechatAnswer, WechatBridge } from "./bridge.js";
 import type { ResolvedWeixinAccount } from "./ilink/auth/accounts.js";
 import { sendWeixinMediaFile } from "./ilink/messaging/send-media.js";
-import { compressForUpload, makePreviewCopy } from "./image-compress.js";
+import { prepareForUpload, previewImage } from "./image-compress.js";
 import { getMimeFromFilename } from "./ilink/media/mime.js";
 import { stripEmoji, stripWechatCodes } from "./emoji.js";
 
 import { appendMemoryEntry, oneOffReminderReason } from "./memory.js";
-import { isSendWindowClosed } from "./backlog.js";
-import { settleDelivery } from "./send-outcome.js";
+import { isSendWindowClosed, type KeepWhy } from "./backlog.js";
+import { withOrigin, withSentLabel } from "./delivery-tap.js";
+import { petHub, registerDesktopTextTool, type PetHub } from "./pet-hub.js";
+import { keepWhy, laterPhrase, refusedMessage, settleDelivery } from "./send-outcome.js";
 import { logger } from "./ilink/util/logger.js";
+import { FILE_BACKGROUND_AFTER_MS } from "./quick-reply.js";
+import { FILE_SEND_LIMIT_MS } from "./time-limit.js";
 
 export type SendFileToolDeps = {
   /** The live bridge (sender routing), or null while the monitor is down. */
@@ -33,7 +38,37 @@ export type SendFileToolDeps = {
   /** The bound account (API credentials), or null before first login. */
   getAccount: () => ResolvedWeixinAccount | null;
   config: ClawbotConfig;
+  /** Where send_desktop_text records the reply; the process's hub unless a test hands one in. */
+  desktopHub?: () => PetHub;
+  /** Tests: the upload send_wechat_file runs (uploadFileTo), and how long before it goes on in the background. */
+  upload?: typeof uploadFileTo;
+  fileBackgroundMs?: number;
 };
+
+/**
+ * An upload's result; "background" once `ms` have passed without one; "stopped" when the round is stopped
+ * first. The upload itself goes on either way (send_wechat_file hands it to the bridge).
+ */
+function raceUpload(upload: Promise<FileUploadResult>, ms: number, signal?: AbortSignal): Promise<FileUploadResult | "background" | "stopped"> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (result: FileUploadResult | "background" | "stopped"): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+    const onAbort = (): void => finish("stopped");
+    const timer = setTimeout(() => finish("background"), ms);
+    if (signal?.aborted === true) {
+      finish("stopped");
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    upload.then(finish, (err: unknown) => finish({ ok: false, windowClosed: false, permanent: false, message: `发送失败: ${String(err)}` }));
+  });
+}
 
 /**
  * Payload sizes above which the WeChat C2C CDN refuses an upload.
@@ -90,6 +125,41 @@ const CDN_REJECT_ABOVE_FILE_BYTES = 1024 * 1024;
  * value — render is what projects the stored value into model content, so it
  * also works when the session is replayed.
  */
+/**
+ * A path the model gave, made absolute against the calling session's working
+ * directory, found the way the host's own file tools find it (dsh-tool-fs:
+ * the workingDirectory service on DSH 0.2.1, the session header's cwd before).
+ * Without a session: the folder a new WeChat session starts in.
+ */
+export async function resolveToolPath(
+  agentCtx: Context,
+  rawPath: string,
+  config: ClawbotConfig,
+  exec?: { agent?: unknown; signal?: AbortSignal },
+): Promise<string> {
+  if (path.isAbsolute(rawPath)) return path.normalize(rawPath);
+  let base: string | undefined;
+  const agent = exec?.agent as { session?: { header?: { cwd?: unknown } } } | undefined;
+  if (agent !== undefined) {
+    const service = agentCtx.get("workingDirectory") as
+      | { ensure?: (agent: unknown, signal?: AbortSignal) => Promise<string>; get?: (session: unknown) => string }
+      | undefined;
+    try {
+      base = await service?.ensure?.(agent, exec?.signal);
+    } catch {
+      // the folder as last committed (no I/O), else the one the session was created in
+      try {
+        base = service?.get?.((agent as { session?: unknown }).session);
+      } catch {
+        // no committed folder either
+      }
+    }
+    const recorded = agent.session?.header?.cwd;
+    base ??= typeof recorded === "string" ? recorded : undefined;
+  }
+  return path.resolve(base ?? config.cwd ?? defaultSessionCwd(), rawPath);
+}
+
 function registerLookAtImageTool(agentCtx: Context, deps: SendFileToolDeps): void {
   agentCtx.tools.register(
     defineTool({
@@ -162,11 +232,9 @@ function registerLookAtImageTool(agentCtx: Context, deps: SendFileToolDeps): voi
           }];
         },
       },
-      async execute(args) {
+      async execute(args, exec) {
         const { path: rawPath } = args as { path: string };
-        const resolved = path.isAbsolute(rawPath)
-          ? path.normalize(rawPath)
-          : path.resolve(deps.config.cwd ?? process.cwd(), rawPath);
+        const resolved = await resolveToolPath(agentCtx, rawPath, deps.config, exec);
 
         // Preferred path: the route takes images, so commit the bytes and let
         // the model look for itself.
@@ -198,7 +266,7 @@ function registerLookAtImageTool(agentCtx: Context, deps: SendFileToolDeps): voi
         // Fallback: text-only route (or the attach failed). Hand back a small
         // copy plus an explicit instruction, so the turn still completes.
         try {
-          const preview = makePreviewCopy(resolved, {
+          const preview = await previewImage(resolved, {
             maxImageEdge: deps.config.maxImageEdge,
             imageQuality: deps.config.imageQuality,
             compressThresholdBytes: deps.config.compressThresholdBytes,
@@ -227,6 +295,13 @@ export function registerSendFileTool(agentCtx: Context, deps: SendFileToolDeps):
   registerLookAtImageTool(agentCtx, deps);
   registerMemoryTool(agentCtx);
   registerSendTextTool(agentCtx, deps);
+  // The reply tool for messages typed on this computer (the 微信 Bot page, a desktop pet), beside its
+  // WeChat twin (same agent, same tracked registration). Built in: 「桌宠连接」 does not change it.
+  registerDesktopTextTool(agentCtx, {
+    config: deps.config,
+    hub: deps.desktopHub ?? (() => petHub()),
+    answeringDesktop: () => deps.getBridge()?.answeringDesktop() ?? false,
+  });
   registerWechatAskTool(agentCtx, deps);
   agentCtx.tools.register(
     defineTool({
@@ -267,6 +342,7 @@ export function registerSendFileTool(agentCtx: Context, deps: SendFileToolDeps):
             message: { type: "string", required: true },
             deferred: { type: "boolean" },
             held: { type: "boolean" },
+            background: { type: "boolean" },
           },
         },
         render: (_args, value) => [
@@ -274,6 +350,8 @@ export function registerSendFileTool(agentCtx: Context, deps: SendFileToolDeps):
             type: "text",
             text: value.held
               ? `先没发，对方又发来了新消息: ${value.message}`
+              : value.background
+              ? `⏳ 还在后台发送: ${value.message}`
               : value.deferred
               ? `⏳ 已存下，稍后补发: ${value.message}`
               : value.ok
@@ -288,6 +366,11 @@ export function registerSendFileTool(agentCtx: Context, deps: SendFileToolDeps):
         if (!bridge) {
           return { ok: false, message: "微信桥接未运行（监控未启动）" };
         }
+        // Files go only to the owner's rounds (audit C5): the tool fence keeps this tool out of a round for
+        // anyone else; this is the second lock, for a host that would still let a call through.
+        if (bridge.round()?.kind === "guest") {
+          return { ok: false, message: "这一轮在回复白名单里的别人，不是机主：发文件只在机主自己的对话里能用。" };
+        }
         const account = deps.getAccount();
         if (!account?.configured) {
           return { ok: false, message: "没有已绑定的微信账号" };
@@ -301,9 +384,9 @@ export function registerSendFileTool(agentCtx: Context, deps: SendFileToolDeps):
         if (await bridge.holdReply(sender, exec?.signal)) return { ok: false, held: true, message: bridge.holdMessage };
         if (exec?.signal?.aborted) return { ok: false, message: "这一轮已经停止，文件没有发出。" };
 
-        const resolved = path.isAbsolute(rawPath)
-          ? path.normalize(rawPath)
-          : path.resolve(deps.config.cwd ?? process.cwd(), rawPath);
+        const resolved = await resolveToolPath(agentCtx, rawPath, deps.config, exec);
+        // Finding the session's folder can wait; a turn stopped meanwhile sends nothing.
+        if (exec?.signal?.aborted) return { ok: false, message: "这一轮已经停止，文件没有发出。" };
 
         let stat: fs.Stats;
         try {
@@ -317,7 +400,9 @@ export function registerSendFileTool(agentCtx: Context, deps: SendFileToolDeps):
 
         logger.info(`send_wechat_file: sending ${resolved} (${stat.size} bytes) to ${sender}`);
 
-        const upload = await uploadFileTo({
+        // A file sent in a reminder turn is the bot's own (the chat ledger and the desktop pet tell it from a reply).
+        let announced = false;
+        const uploading = withOrigin(bridge.proactiveOrigin(), () => (deps.upload ?? uploadFileTo)({
           config: deps.config,
           account,
           to: sender,
@@ -326,7 +411,10 @@ export function registerSendFileTool(agentCtx: Context, deps: SendFileToolDeps):
           bytes: stat.size,
           caption,
           original,
-          announce: (label) => { bridge.sendTextTo(sender, label, { transient: true }); },
+          announce: (label) => {
+            announced = true;
+            bridge.sendTextTo(sender, label, { transient: true });
+          },
           // 「正在输入」 while the upload runs. Usually already up for the whole
           // turn (see typing.ts); this covers a file sent from a reminder turn.
           beforeUpload: () => {
@@ -336,17 +424,37 @@ export function registerSendFileTool(agentCtx: Context, deps: SendFileToolDeps):
           // The file (or the failure) lands now: restart the keepalive clock so
           // the indicator does not flash back right after it.
           afterUpload: () => bridge.noteDelivered(sender),
-        });
-        if (upload.ok) return { ok: true, message: resolved };
-        if (upload.windowClosed) {
-          // WeChat will not let the bot write first right now: keep it and send
-          // it after the user's next message (see backlog.ts).
-          bridge.keepFile(sender, { path: resolved, caption, original });
+        }));
+        // A 「停」 meanwhile says the file goes on (G3 review).
+        bridge.noteUpload?.(sender, resolved, uploading);
+        // Still uploading after FILE_BACKGROUND_AFTER_MS, or the round is stopped meanwhile (audit B1, HANG-3):
+        // the upload goes on in the background and the bridge reports how it ended; the bot is free now.
+        const upload = await raceUpload(uploading, deps.fileBackgroundMs ?? FILE_BACKGROUND_AFTER_MS, exec?.signal);
+        if (upload === "background" || upload === "stopped") {
+          bridge.fileInBackground(sender, uploading, { path: resolved, caption, original }, () => exec?.signal?.aborted === true);
+          logger.info(`send_wechat_file: ${resolved} still uploading; it goes on in the background (${upload})`);
+          if (upload === "stopped") return { ok: false, message: "这一轮已经停止；文件已经在传，传完会自己送到，不要再发。" };
           return {
             ok: true,
-            deferred: true,
-            message: `${resolved}（微信现在不让 bot 主动发消息，这个文件已存下，对方下次发消息、你回复完之后会自动补发，不用重试）`,
+            background: true,
+            message: `${resolved}（还在传，传完会自己送到他微信上，不要重发。`
+              + (announced ? "他已经看到「正在发送」了，不用再说。" : "先用一句话告诉他正在发，发完不用再说。")
+              + "没别的要做就结束这一轮。）",
           };
+        }
+        if (upload.ok) return { ok: true, message: resolved };
+        if (!upload.permanent) {
+          // It did not go out for a reason that passes (WeChat's window, no network, a send that broke
+          // midway): keep it (backlog.ts) and send it later, as a text is (audit A6). Too big never passes.
+          const why = upload.why ?? (upload.windowClosed ? "window" : "other");
+          if (bridge.keepFile(sender, { path: resolved, caption, original }, why)) {
+            const now = why === "window" ? "微信现在不让 bot 主动发消息" : why === "offline" ? "电脑现在连不上微信的服务器" : "这次没发出去";
+            return {
+              ok: true,
+              deferred: true,
+              message: `${resolved}（${now}，这个文件已存下，${laterPhrase(why)}，不用重试）`,
+            };
+          }
         }
         return { ok: false, message: upload.message };
       },
@@ -355,8 +463,9 @@ export function registerSendFileTool(agentCtx: Context, deps: SendFileToolDeps):
 }
 
 /** What one upload came to; `windowClosed` = WeChat would not let the bot write first. */
-/** `permanent`: WeChat will never take it (over the CDN ceiling); anything else may work later. */
-export type FileUploadResult = { ok: true } | { ok: false; windowClosed: boolean; permanent: boolean; message: string };
+/** `permanent`: WeChat will never take it (over the CDN ceiling, or the message refused as such); anything else may work later. */
+/** `why`: how the backlog files the failure (send-outcome.ts keepWhy), when it came from a send. */
+export type FileUploadResult = { ok: true } | { ok: false; windowClosed: boolean; permanent: boolean; message: string; why?: KeepWhy };
 
 /**
  * Compress (unless `original`), refuse what the CDN will reject, then upload
@@ -384,9 +493,9 @@ export async function uploadFileTo(params: {
   // opaque, and each failure burned the whole retry ladder, so one photo
   // hung for ~4 minutes and then failed. Downscale first unless the
   // caller explicitly asked for the untouched file.
-  const prep = original === true
+  const prep: { path: string; bytes: number; temp: boolean; note?: string; noCompressor?: boolean; unreadable?: boolean } = original === true
     ? { path: resolved, bytes, temp: false, note: undefined }
-    : compressForUpload(resolved, {
+    : await prepareForUpload(resolved, {
         maxImageEdge: config.maxImageEdge,
         imageQuality: config.imageQuality,
         compressThresholdBytes: config.compressThresholdBytes,
@@ -423,8 +532,20 @@ export async function uploadFileTo(params: {
       message:
         `这个文件 ${mb} MB,超过微信 CDN 实测能收的上限(约 ${limit} MB),传上去只会拿到一个没有说明的 500。`
         + (isImage
-          ? "把设置里的「图片长边上限」或「JPEG 质量」调低一点再试(压缩阈值也要低于这个上限才有用)。"
-          : "非图片走的是另一条上传通道,上限低得多,而且没法压缩 —— 只能换个方式给:压缩分卷、或者放云盘/AirDrop 发链接。"),
+          ? prep.noCompressor === true
+            // Settings advice would be useless here: nothing on this machine can shrink the image.
+            ? "这台电脑上没有能压缩图片的工具(macOS 用系统自带的,其他系统要用 DSH 自带的图片库,这次没能加载),所以只能发这个大小以下的图片。"
+            : prep.unreadable === true
+              ? "这张图片的格式在这台电脑上压缩不了(比如 BMP),请先转成 JPEG 或 PNG 再发。"
+              : "把设置里的「图片长边上限」或「JPEG 质量」调低一点再试(压缩阈值也要低于这个上限才有用)。"
+          : /\.hei[cf]$/i.test(prep.path)
+            ? process.platform === "darwin"
+              // macOS converts HEIC to JPEG unless the untouched original was asked for.
+              ? "这是 HEIC 格式的照片原图:微信只把它当普通文件收,超过 1 MB 就发不出去。不要求发原图的话,会先转成 JPEG 再发。"
+              // Prebuilt sharp has no HEVC decoder, so nothing here turns HEIC into JPEG.
+              : "这是 HEIC 格式的照片(iPhone 默认的格式):这台电脑上转不了 JPEG,微信只能把它当普通文件收,超过 1 MB 就发不出去。"
+                + "可以先在手机上转成 JPEG,或者把 iPhone「设置 → 相机 → 格式」改成「兼容性最佳」。"
+            : `非图片走的是另一条上传通道,上限低得多,而且没法压缩 —— 只能换个方式给:压缩分卷、或者放云盘${process.platform === "darwin" ? "/AirDrop " : ""}发链接。`),
     };
   }
 
@@ -438,15 +559,17 @@ export async function uploadFileTo(params: {
   if (prep.bytes >= config.noticeMinBytes) {
     const sizeMb = (prep.bytes / (1024 * 1024)).toFixed(1);
     const label = prep.note !== undefined
-      ? `正在发送 \`${path.basename(resolved)}\`（已压缩 ${prep.note}），可能需要一会儿…`
-      : `正在发送 \`${path.basename(resolved)}\`（${sizeMb} MB），大文件可能需要一会儿…`;
+      ? `正在发送「${path.basename(resolved)}」（已压缩 ${prep.note}），可能需要一会儿…`
+      : `正在发送「${path.basename(resolved)}」（${sizeMb} MB），大文件可能需要一会儿…`;
     announce?.(label);
   }
 
   beforeUpload?.();
 
   try {
-    await sendWeixinMediaFile({
+    // Under the file's own name for the chat ledger: `prep.path` may be a
+    // compressed temp copy, and the image request carries no name at all.
+    await withSentLabel({ name: path.basename(resolved), bytes: prep.bytes, path: resolved }, () => sendWeixinMediaFile({
       filePath: prep.path,
       to,
       text: config.stripEmoji ? stripEmoji(caption ?? "") : stripWechatCodes(caption ?? ""),
@@ -457,14 +580,18 @@ export async function uploadFileTo(params: {
         timeoutMs: 30_000,
       },
       cdnBaseUrl: account.cdnBaseUrl,
-    });
+      // Every try of every upload this send makes, together (audit B4).
+      signal: AbortSignal.timeout(FILE_SEND_LIMIT_MS),
+    }));
   } catch (err) {
     logger.error(`send_wechat_file: failed ${resolved}: ${String(err)}`);
     return {
       ok: false,
       windowClosed: isSendWindowClosed(err),
-      permanent: false,
+      // WeChat refused the message as such (HTTP 400, 413): sent again it fails the same way, so it is not kept.
+      permanent: refusedMessage(err),
       message: `发送失败: ${err instanceof Error ? err.message : String(err)}`,
+      why: keepWhy(err),
     };
   } finally {
     // Drop the downscaled copy; the original on disk is never touched.
@@ -536,11 +663,12 @@ function registerMemoryTool(agentCtx: Context): void {
         // should reach for schedule_create instead of retrying another section.
         const refused = oneOffReminderReason(section, content ?? "");
         if (refused !== null) {
-          logger.info(`remember_user_info: refused section=${section ?? "基本档案"} content=${content ?? ""}`);
+          logger.info(`remember_user_info: refused section=${section ?? "基本档案"} chars=${(content ?? "").length}`);
           return { ok: false, message: refused };
         }
         const changed = appendMemoryEntry(section ?? "基本档案", content ?? "");
-        logger.info(`remember_user_info: section=${section ?? "基本档案"} changed=${changed} content=${content ?? ""}`);
+        // The log keeps the size and the section, never what was remembered (audit SEC-08).
+        logger.info(`remember_user_info: section=${section ?? "基本档案"} changed=${changed} chars=${(content ?? "").length}`);
         return {
           ok: changed,
           message: changed ? `已记住: ${content}` : "内容已存在或为空,未重复写入",
@@ -572,7 +700,7 @@ function registerSendTextTool(agentCtx: Context, deps: SendFileToolDeps): void {
           type: "string",
           required: true,
           description:
-            "The exact text to send to WeChat (plain text, no emojis; may use WeChat native emoji codes like [捂脸]).",
+            "The exact text to send to WeChat, as plain text. No bracket emoji codes such as [捂脸]: WeChat shows them as typed, so they are removed before sending.",
         },
       },
       output: {
@@ -630,17 +758,54 @@ function registerSendTextTool(agentCtx: Context, deps: SendFileToolDeps): void {
           return { ok: true, message: content };
         }
         logger.warn(`send_wechat_text: to=${sender} chars=${finalText.length} not delivered: ${outcome.reason}`);
-        if (outcome.kept) return { ok: false, kept: true, message: `${outcome.reason}。这条已经存起来，对方下次发消息后会自动补发，不要再发。` };
+        if (outcome.kept) return { ok: false, kept: true, message: `${outcome.reason}。这条已经存起来，${laterPhrase(outcome.why)}，不要再发。` };
         return {
           ok: false,
           message: outcome.unsure
             ? `不确定发出去没有：${outcome.reason}。为免对方收到两遍，不要再发这一条。`
-            : `没有发出去，对方收不到这一条：${outcome.reason}。`,
+            : outcome.refused === true
+              ? `没有发出去，对方收不到这一条：${outcome.reason}。原样再发也一样，换个说法（短一些、去掉特殊符号）再发。`
+              : `没有发出去，对方收不到这一条：${outcome.reason}。`,
         };
       },
     }),
   );
 }
+
+/**
+ * What ask_user_question tells the bot about a question asked on WeChat (audit B5). Not delivered: he never
+ * saw it, so nothing waits and nothing he writes next is its answer.
+ */
+export function askedOnWechat(asked: WechatAnswer): { ok: boolean; answer?: string; message: string } {
+  switch (asked.status) {
+    case "answered":
+      return { ok: true, answer: asked.reply, message: "已收到回答" };
+    case "undelivered":
+      // Unsure (G3 review): it may have reached him, and his answer would come as a message of its own.
+      if (asked.unsure === true) {
+        return {
+          ok: false,
+          message: `问题可能没发出去（${asked.detail}），插件没有在等他回答。他要是回了，会作为下一条消息到你这里，`
+            + "你自己判断是不是在回答这个问题；拿不准就再问一次。在那之前先别做要他拿主意的事。",
+        };
+      }
+      return {
+        ok: false,
+        message: `问题没有发出去（${asked.detail}），他没看到，所以没有在等他回答；他接下来发的话也不是这个问题的回答。`
+          + "先别做要他拿主意的事；能发消息了再问。",
+      };
+    case "timeout":
+      return { ok: false, message: "等待回答超时：问题他收到了，但一直没回。" };
+    case "stopped":
+      return { ok: false, message: "这一轮已经停止，问题已经撤回。" };
+    default:
+      return { ok: false, message: "不知道该问谁（没有活跃的微信会话，也没有绑定的机主）。" };
+  }
+}
+
+/** What ask_user_question answers in a round nobody is chatting in, once the question went to the owner (audit C7). */
+export const ASKED_FOR_LATER = "现在没人在聊（定时提醒或「任务」那一轮），不能等回答：问题已经发给机主了，他回来回复时会作为一条新消息到你这里，到时再接着办。"
+  + "这一轮先别做要他拿主意的事，也不用再把问题发一遍。";
 
 /**
  * Register a WeChat-scoped override of `ask_user_question`: the global tool
@@ -653,7 +818,8 @@ function registerWechatAskTool(agentCtx: Context, deps: SendFileToolDeps): void 
     defineTool({
       name: "ask_user_question",
       description:
-        "Ask the user a question and wait for their answer. The question is delivered to the user's WeChat; returns their reply text (or null on timeout). " +
+        // Where a [电脑消息] turn's question goes: back to the computer it came from.
+        "Ask the user a question and wait for their answer. The question is delivered to the user's WeChat, or to the chat on this computer (the 微信 Bot page or a desktop pet) when you are answering a [电脑消息]; returns their reply text (or null on timeout). " +
         "Use when you need a choice/confirmation before continuing.",
       parameters: {
         question: {
@@ -689,12 +855,24 @@ function registerWechatAskTool(agentCtx: Context, deps: SendFileToolDeps): void 
         const recipient = bridge.activeSender ?? deps.getAccount()?.userId;
         if (recipient && await bridge.holdReply(recipient, exec.signal)) return { ok: false, message: bridge.holdMessage };
         if (exec.signal?.aborted) return { ok: false, message: "这一轮已经停止，没有提问。" };
+        // A round nobody is chatting in (a reminder, a 「任务」) waits for nobody (audit C7): the question goes
+        // to the owner, and their answer comes later as a message of its own.
+        if (!bridge.asksGoToDesktop() && bridge.nobodyChatting()) {
+          return bridge.askLater(q)
+            ? { ok: false, message: ASKED_FOR_LATER }
+            : { ok: false, message: "现在没人在聊（定时提醒或「任务」那一轮），问题也没能发给机主（不知道机主是谁，或者微信没连上）。这一轮先别做要他拿主意的事。" };
+        }
         // Forward the turn's signal: a stopped turn withdraws its question
-        // instead of leaving it to swallow the user's next message.
-        const answer = await bridge.askWechat(q, undefined, exec.signal);
-        return answer !== null
-          ? { ok: true, answer, message: "已收到回答" }
-          : { ok: false, message: "等待回答超时或中断" };
+        // instead of leaving it to swallow the user's next message. Answering
+        // the owner at the computer (a [电脑消息] turn), it is asked in the pet.
+        if (bridge.asksGoToDesktop()) {
+          const answer = await bridge.askDesktop(q, undefined, exec.signal);
+          return answer !== null
+            ? { ok: true, answer, message: "已收到回答" }
+            : { ok: false, message: "等待回答超时或中断" };
+        }
+        const asked = await bridge.askWechat(q, undefined, exec.signal);
+        return askedOnWechat(asked);
       },
     }),
   );

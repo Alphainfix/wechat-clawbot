@@ -16,7 +16,11 @@
  *   1. DSH's own speech recognition (`ctx.speechToText`, the experimental
  *      语音输入 bundle: a local SenseVoice model), when the owner has switched
  *      it on and its model is on disk. The same on macOS, Windows and Linux,
- *      which is what makes voice work alike for everyone.
+ *      which is what makes voice work alike for everyone. Only a recognizer on
+ *      this machine, unless the owner picked a cloud one in DSH themselves: DSH
+ *      0.3's bundle also brings DeepSeek's cloud recognition, first in its
+ *      automatic order, and with a DeepSeek key it would take the recording
+ *      (audit A1). The plugin names the recognizer it means in every request.
  *   2. This Mac's on-device models, through `clawbot-speech`: nothing to set
  *      up, macOS 26 and later only.
  * With neither, the owner is told how to switch the first one on (the bot can
@@ -77,13 +81,16 @@ export type HostSpeech = {
       location?: string;
       preparation?: { phase?: string; message?: string; completedBytes?: number; totalBytes?: number };
     }>;
-    selection?: { providerId?: string; language?: string };
+    /** mode (DSH 0.3): "explicit", the owner's pick; "auto", DSH's own pick by its order. Older DSHs have no auto. */
+    selection?: { providerId?: string; language?: string; mode?: string };
   };
-  /** Pins the selected recognizer for one recording: a canonical 16 kHz mono 16-bit WAV. */
-  resolve(request: { audio: Uint8Array }): unknown;
+  /** Pins a recognizer (the one named, else DSH's pick) for one recording: a canonical 16 kHz mono 16-bit WAV. */
+  resolve(request: { audio: Uint8Array; providerId?: string }): unknown;
   transcribe(spec: unknown, signal: AbortSignal): Promise<{ text?: unknown }>;
   /** Start (or join) the download of the recognizer's model. */
   prepare?(id: string, options?: unknown): void;
+  /** Save the owner's pick in DSH's profile, for the web page's microphone too (DSH 0.2.2 and later). */
+  configure?(patch: { providerId?: string; language?: string }): Promise<void>;
 };
 
 /** Where DSH's speech recognition stands. */
@@ -93,23 +100,49 @@ export type HostSpeechStatus =
   | {
       /** ready: can transcribe now. preparing: the model is being fetched or loaded. unprepared: no model yet. */
       state: "ready" | "preparing" | "unprepared" | "failed";
+      /** The recognizer the plugin uses: DSH's pick when it runs here or the owner made it, else the first one here. */
       providerId: string;
       name: string;
       phase: string;
-      /** Whether the recognizer runs on this machine (false: the owner configured a cloud one in DSH). */
+      /** Whether the recognizer runs on this machine (false: the owner picked a cloud one in DSH themselves). */
       local: boolean;
+      /** DSH picks a recognizer by itself (0.3's automatic order), so the owner's local one can be pinned (voice-setup.ts). */
+      automatic?: true;
       message?: string;
       completedBytes?: number;
       totalBytes?: number;
     };
+
+type HostProvider = ReturnType<HostSpeech["snapshot"]>["providers"][number];
+
+/** Phases in which a recognizer takes a recording now, and those in which it refuses until someone acts (as DSH has them). */
+const RECORDABLE = new Set(["ready", "standby", "waking"]);
+const REFUSING = new Set(["unavailable", "failed"]);
+
+/**
+ * The recognizer a WeChat voice message goes to (audit A1): DSH's pick when it
+ * runs on this machine, or when the owner chose it themselves (0.3's "explicit";
+ * older DSHs have only that). When DSH picked a cloud one by its automatic
+ * order, the first one on this machine instead, as DSH would order them: one
+ * that records now, else one that does not refuse, else the first. None here: none.
+ */
+function chooseProvider(snap: ReturnType<HostSpeech["snapshot"]>): HostProvider | undefined {
+  const wanted = snap.selection?.providerId;
+  const automatic = snap.selection?.mode === "auto";
+  const picked = snap.providers.find((p) => p.id === wanted) ?? (wanted === undefined ? snap.providers[0] : undefined);
+  if (picked !== undefined && (picked.location !== "cloud" || (!automatic && wanted !== undefined))) return picked;
+  if (wanted !== undefined && !automatic) return undefined; // the owner's own pick, not registered now
+  const here = snap.providers.filter((p) => p.location !== "cloud");
+  const phase = (p: HostProvider): string => String(p.preparation?.phase ?? "ready");
+  return here.find((p) => RECORDABLE.has(phase(p))) ?? here.find((p) => !REFUSING.has(phase(p))) ?? here[0];
+}
 
 /** Read DSH's speech recognition without trusting it to be there or to be the version this was written against. */
 export function hostSpeechStatus(speech: HostSpeech | undefined): HostSpeechStatus {
   if (speech === undefined || speech === null || typeof speech.snapshot !== "function") return { state: "absent" };
   try {
     const snap = speech.snapshot();
-    const wanted = snap.selection?.providerId;
-    const provider = snap.providers.find((p) => p.id === wanted) ?? (wanted === undefined ? snap.providers[0] : undefined);
+    const provider = chooseProvider(snap);
     if (provider === undefined) return { state: "absent" };
     const phase = String(provider.preparation?.phase ?? "ready");
     const state = phase === "ready" || phase === "standby" || phase === "waking"
@@ -123,6 +156,7 @@ export function hostSpeechStatus(speech: HostSpeech | undefined): HostSpeechStat
       name: typeof provider.name === "string" && provider.name !== "" ? provider.name : String(provider.id),
       phase,
       local: provider.location !== "cloud",
+      ...(snap.selection?.mode === "auto" ? { automatic: true as const } : {}),
       ...(typeof provider.preparation?.message === "string" ? { message: provider.preparation.message.slice(0, 200) } : {}),
       ...(typeof provider.preparation?.completedBytes === "number" ? { completedBytes: provider.preparation.completedBytes } : {}),
       ...(typeof provider.preparation?.totalBytes === "number" ? { totalBytes: provider.preparation.totalBytes } : {}),
@@ -539,12 +573,15 @@ export type VoiceDeps = {
   platformSupported?: () => boolean;
 };
 
-/** One recording through DSH's recognizer. Throws when it does. */
-async function transcribeWithHost(speech: HostSpeech, wav: Buffer): Promise<string> {
+/**
+ * One recording through DSH's recognizer `providerId` (hostSpeechStatus's choice), named in the request:
+ * DSH's own pick may be a cloud one. Throws when it does.
+ */
+async function transcribeWithHost(speech: HostSpeech, wav: Buffer, providerId: string): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error(`no transcript after ${HOST_TRANSCRIBE_TIMEOUT_MS / 1000} s`)), HOST_TRANSCRIBE_TIMEOUT_MS);
   try {
-    const result = await speech.transcribe(speech.resolve({ audio: wav }), controller.signal);
+    const result = await speech.transcribe(speech.resolve({ audio: wav, providerId }), controller.signal);
     return typeof result?.text === "string" ? tidyTranscript(result.text) : "";
   } finally {
     clearTimeout(timer);
@@ -554,9 +591,11 @@ async function transcribeWithHost(speech: HostSpeech, wav: Buffer): Promise<stri
 async function downloadVoice(item: MessageItem, cdnBaseUrl: string): Promise<Buffer> {
   const media = item.voice_item?.media;
   if (!media) throw new Error("no media");
+  // The fetch itself stops at the limit too (audit B4); the race below only stopped the waiting.
+  const limits = { timeoutMs: DOWNLOAD_TIMEOUT_MS, maxBytes: 20 * 1024 * 1024 };
   return media.aes_key
-    ? downloadAndDecryptBuffer(media.encrypt_query_param ?? "", media.aes_key, cdnBaseUrl, "inbound voice", media.full_url)
-    : downloadPlainCdnBuffer(media.encrypt_query_param ?? "", cdnBaseUrl, "inbound voice-plain", media.full_url);
+    ? downloadAndDecryptBuffer(media.encrypt_query_param ?? "", media.aes_key, cdnBaseUrl, "inbound voice", media.full_url, limits)
+    : downloadPlainCdnBuffer(media.encrypt_query_param ?? "", cdnBaseUrl, "inbound voice-plain", media.full_url, limits);
 }
 
 /**
@@ -620,7 +659,7 @@ export async function transcribeVoiceItem(item: MessageItem, deps: VoiceDeps): P
   let hostFailure: string | undefined;
   if (host.state === "ready" && speech !== undefined && audio.canonical) {
     try {
-      const text = await transcribeWithHost(speech, audio.bytes);
+      const text = await transcribeWithHost(speech, audio.bytes, host.providerId);
       if (text === "") {
         logger.info(`voice: WeChat sent no transcript; DSH's ${host.name} heard nothing in it (${seconds()}s)`);
         return { ok: false, reason: "empty" };
@@ -672,7 +711,7 @@ export const VOICE_SETUP_PHRASE = "打开语音输入";
  * 语音输入, which the bot can switch on for the owner.
  */
 export function voiceNotice(outcome: VoiceOutcome | undefined): string {
-  const head = "[DSH] 这条语音微信没有附上转写的文字，";
+  const head = "这条语音微信没有附上转写的文字，";
   const typeIt = "这条麻烦先打字发给我。";
   const retry = "麻烦打字发给我，或者再发一次。";
   const how = `DSH 自带一个「语音输入」插件，打开后语音就在这台电脑上转成文字。回我「${VOICE_SETUP_PHRASE}」我来替你开，或者自己在电脑的 DSH 网页里点「插件」→「语音输入」。`;

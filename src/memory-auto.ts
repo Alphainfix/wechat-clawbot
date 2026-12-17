@@ -250,7 +250,7 @@ export async function captureTurnMemory(
     if (!result) continue;
     if (appendMemoryEntry(result.section, result.fact)) {
       added += 1;
-      logger.info(`memory-auto: LLM captured "${result.fact}" -> ${result.section}`);
+      logger.info(`memory-auto: captured a fact of ${result.fact.length} chars -> ${result.section}`);
     }
   }
   return added;

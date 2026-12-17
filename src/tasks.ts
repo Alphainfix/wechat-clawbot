@@ -1,19 +1,20 @@
 /**
  * 派活: work the WeChat bot hands to a DSH conversation of its own, and follows.
  *
- * The owner says on WeChat 「开个会话把…做了，做完告诉我」.
+ * The owner says (on WeChat or at the desktop pet) 「开个会话把…做了，做完告诉我」.
  * The bot calls `dispatch_task`: a new conversation starts in the folder named,
  * gets the instructions and a footer with the task's number, and works in the
  * web UI. When it is done, stuck, or needs the owner to decide, it calls
- * `report_task`: the owner gets that on WeChat, the bot gets a copy in its own
- * conversation, and the task table is updated. A turn that ends without a
- * report is reported anyway, from its last reply, so a task never goes quiet.
+ * `report_task`: the owner gets that on WeChat and on the desktop pet (ledger
+ * origin `task`), the bot gets a copy in its own conversation, and the task
+ * table is updated. A turn that ends without a report is reported anyway, from
+ * its last reply, so a task never goes quiet.
  *
- * Built on what is already here: the new conversation is started like
- * /mcp/create's (startDshSession), messages go in through sendToDshSession,
- * its tail is read with readDshSession, and a report reaches the owner through
- * notifyOwner (WeChat, the backlog when WeChat refuses, the copy into the
- * bot's conversation).
+ * Built on what is already here, nothing made twice: the new
+ * conversation is started like /mcp/create's (startDshSession), messages go
+ * in through sendToDshSession, its tail is read with readDshSession, and a
+ * report reaches the owner through notifyOwner (WeChat, the backlog when WeChat
+ * refuses, the desktop pet, the copy into the bot's conversation).
  *
  * ## The table
  *
@@ -22,7 +23,7 @@
  * so 「任务 3」 means one task for good. One table per process (globalThis): DSH
  * reloads this plugin without disposing the old instance.
  *
- * Tasks run in this DSH, on this computer.
+ * Tasks run on this computer only for now.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -36,11 +37,14 @@ import type { ResolvedWeixinAccount } from "./ilink/auth/accounts.js";
 import { resolveStateDir } from "./ilink/storage/state-dir.js";
 import { logger } from "./ilink/util/logger.js";
 import { zonedStamp } from "./localtime.js";
+import { FileMark } from "./file-mark.js";
 import { readDshSession, sendToDshSession, startDshSession } from "./dsh-sessions.js";
 import { NOTIFY_TOOL, notifyOwner, type OwnerNotifyDeps } from "./owner-notify.js";
+import { failureLabel } from "./backlog.js";
+import { SUBAGENT_HIDDEN_TOOLS, TASK_HIDDEN_TOOLS, fenceAgent, fenceLabel, fencedPreset, parentSessionOf } from "./tool-fence.js";
 import {
-  activeRun, codexFooter, readRunEvents, runAlive, runFiles, runOutcome, startCodexRun, stopRun,
-  type CodexTaskState,
+  activeRun, checkRun, codexFooter, pidExists, readRunEvents, runFiles, runOutcome, startCodexRun, startedHere,
+  stopRunChecked, type CodexTaskState, type RunCheck,
 } from "./codex-tasks.js";
 
 export const TASKS_FILE = "tasks.jsonl";
@@ -51,6 +55,14 @@ export const TASK_SOURCE = "plugin:clawbot-task";
 
 export type TaskStatus = "running" | "question" | "done" | "failed" | "cancelled" | "stopped";
 const STATUSES = new Set<string>(["running", "question", "done", "failed", "cancelled", "stopped"]);
+/** How much of a dispatched task's instructions its record keeps (TaskRecord.ask). */
+const ASK_MAX = 2000;
+
+/** The instructions as a record keeps them: trimmed, at most ASK_MAX characters (whole code points). */
+function askOf(body: string): string {
+  const chars = [...body.trim()];
+  return chars.length > ASK_MAX ? `${chars.slice(0, ASK_MAX).join("")}…` : chars.join("");
+}
 
 export type TaskRecord = {
   id: number;
@@ -71,6 +83,23 @@ export type TaskRecord = {
   codex?: CodexTaskState;
   /** The model its DSH conversation runs on, as the host had it right after the start (12-04: the bot guessed one). */
   model?: TaskModel;
+  /**
+   * What dispatch_task asked for (its instructions, the first ASK_MAX characters), for the board's task history.
+   * Absent on tasks from before, and on the inbox's own tasks: their items keep what was asked.
+   */
+  ask?: string;
+  /**
+   * Where the request the bot dispatched it for was written (the bridge's turnPlace): 微信, 定时任务,
+   * 网页, 桌宠 · Mac … The board and the task history say so; absent on tasks from before (all WeChat's)
+   * and on the inbox's own.
+   */
+  from?: string;
+  /**
+   * Where the task came from when it was not the bot's dispatch_task: the
+   * inbox (inbox.ts), one task per group of items. Its reports go back the way
+   * the items asked (a comment thread, or the owner), through the hook below.
+   */
+  source?: { kind: "inbox"; group: string };
 };
 
 /** How a status reads to the owner. */
@@ -92,21 +121,22 @@ export class TaskTable {
   private tasks = new Map<number, TaskRecord>();
   /** The conversations of every task: a cheap test for each of the host's session events. */
   private sessions = new Set<string>();
-  private loaded = false;
+  /** Read again whenever another DSH on this computer has written to the file since (file-mark.ts). */
+  private readonly mark: FileMark;
+  /** Told after every put (the inbox's board shows the tasks). */
+  private listeners = new Set<() => void>();
 
   constructor(file: string) {
     this.file = file;
+    this.mark = new FileMark(file);
   }
 
   private load(): void {
-    if (this.loaded) return;
-    this.loaded = true;
-    let text = "";
-    try {
-      text = fs.readFileSync(this.file, "utf-8");
-    } catch {
-      return; // none yet
-    }
+    if (!this.mark.changed()) return;
+    this.tasks = new Map();
+    this.sessions = new Set();
+    const text = this.mark.read();
+    if (text === null) return; // none yet
     for (const line of text.split("\n")) {
       if (line.trim() === "") continue;
       try {
@@ -150,6 +180,12 @@ export class TaskTable {
     return max + 1;
   }
 
+  /** Called after every change; returns the unsubscribe. */
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
   /** Keep `record` (a new task or a change), in memory and on disk. */
   put(record: TaskRecord): TaskRecord {
     this.load();
@@ -158,12 +194,17 @@ export class TaskTable {
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       const created = !fs.existsSync(this.file);
-      fs.appendFileSync(this.file, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+      const line = `${JSON.stringify(record)}\n`;
+      fs.appendFileSync(this.file, line, { mode: 0o600 });
+      this.mark.appended(Buffer.byteLength(line));
       if (created) {
         try { fs.chmodSync(this.file, 0o600); } catch { /* best effort */ }
       }
     } catch (err) {
       logger.warn(`tasks: could not write ${this.file} (kept in memory): ${String(err).slice(0, 160)}`);
+    }
+    for (const listener of [...this.listeners]) {
+      try { listener(); } catch { /* a watcher's problem */ }
     }
     return record;
   }
@@ -208,17 +249,22 @@ function saidInTurn(start: TurnStart | undefined, m: { seq?: unknown; at?: unkno
 // ------------------------------------------------------------------ the fence
 
 /**
- * Tools a task's conversation does not get. Nobody watches it in the web UI:
+ * Tools a task's conversation does not get (tool-fence.ts TASK_HIDDEN_TOOLS):
+ * the WeChat session's list, minus report_task, plus DSH's ask_user_question.
+ * Nobody watches it in the web UI:
  * - `ask_user_question` (the standard preset's, dsh-tool-ask-user in its
  *   default "legacy" mode) shows its card there only and waits for an answer
  *   with no time limit. The task would hang where nobody sees it, and the
  *   fallback would never tell the owner: that turn never ends.
  * - `notify_wechat` reaches the owner past the task table.
+ * - the rest for the WeChat session's reasons (plugin_manager, cordis_inspect,
+ *   computer use, present, goals, restart_harness, ...): a task reads web pages
+ *   and AlphainO comments with nobody watching, so a planted line matters more.
  * report_task does both jobs: a question goes to the owner (status
  * `question`) and the turn ends; the answer comes back as a new message
- * (message_task).
+ * (message_task). Its subagents get SUBAGENT_HIDDEN_TOOLS.
  */
-export const TASK_HIDDEN_TOOLS: readonly string[] = ["ask_user_question", NOTIFY_TOOL];
+export { TASK_HIDDEN_TOOLS };
 
 /** Agents already fenced. Process-wide: DSH reloads this plugin without disposing the old instance. */
 const FENCED = Symbol.for("clawbot.task-fenced");
@@ -241,17 +287,6 @@ const FAMILY = Symbol.for("clawbot.task-family");
 function taskFamily(): Map<string, string> {
   const g = globalThis as unknown as Record<symbol, Map<string, string> | undefined>;
   return (g[FAMILY] ??= new Map<string, string>());
-}
-
-/** The session that started `sessionId` as a subagent (its live header), if any. */
-function parentSessionOf(ctx: Context, sessionId: string): string | undefined {
-  try {
-    const agent = ctx.agents.get(SessionId(sessionId)) as unknown as { session?: { header?: { parentSession?: unknown } } } | undefined;
-    const parent = agent?.session?.header?.parentSession;
-    return parent === undefined || parent === null || String(parent) === "" ? undefined : String(parent);
-  } catch {
-    return undefined;
-  }
 }
 
 /**
@@ -314,15 +349,14 @@ function watchRuns(agent: FenceableAgent, root: string): void {
 }
 
 /**
- * Hide TASK_HIDDEN_TOOLS from the live agent of task conversation `sessionId`,
- * once per agent: a conversation woken again (DSH restarted, the web UI opened
- * it, message_task) runs on a new agent, which the first of its session events
- * fences before its first model request (the host dispatches them as they are
- * written). One name per call, as bridge.ts restrictTools does: a name the host
- * does not know makes restrict() throw, and must not take the other one with it.
- * Returns false when there is no live agent (nothing to fence yet). `root` is
- * the task conversation it works for (itself, for the task's own agent): its
- * subagent runs are counted under it (watchRuns).
+ * Fence the live agent of task conversation `sessionId` (tool-fence.ts): a
+ * conversation woken again (DSH restarted, the web UI opened it, message_task)
+ * runs on a new agent, which `agent/created` or the first of its session
+ * events fences before its first model request (the host dispatches them as
+ * they are written). Returns false when there is no live agent (nothing to
+ * fence yet). `root` is the task conversation it works for (itself, for the
+ * task's own agent; a subagent gets SUBAGENT_HIDDEN_TOOLS): its subagent runs
+ * are counted under it (watchRuns).
  */
 export function fenceTaskAgent(ctx: Context, sessionId: string, root: string = sessionId): boolean {
   let agent: FenceableAgent | undefined;
@@ -333,29 +367,19 @@ export function fenceTaskAgent(ctx: Context, sessionId: string, root: string = s
   }
   if (agent === undefined || agent === null || typeof agent !== "object") return false;
   const fenced = fencedAgents();
-  if (fenced.has(agent)) return true;
-  fenced.add(agent);
-  watchRuns(agent, root);
-  const tools = agent.ctx?.tools;
-  if (typeof tools?.restrict !== "function") {
-    logger.warn(`tasks: ${sessionId} cannot hide ${TASK_HIDDEN_TOOLS.join(", ")} (no tools.restrict on its agent)`);
-    return true;
+  if (!fenced.has(agent)) {
+    fenced.add(agent);
+    watchRuns(agent, root);
   }
-  const hidden: string[] = [];
-  const unknown: string[] = [];
-  for (const name of TASK_HIDDEN_TOOLS) {
-    try {
-      tools.restrict({ deny: [name] });
-      hidden.push(name);
-    } catch {
-      unknown.push(name);
-    }
-  }
-  logger.info(
-    `tasks: ${sessionId} hides ${hidden.join(", ") || "(nothing)"}`
-    + (unknown.length > 0 ? `; the host does not know ${unknown.join(", ")}` : ""),
+  // The task's own list, or a subagent's (tool-fence.ts): restrictions, DSH 0.3's own root that leaves
+  // the names out of the model's tool list, and a guard that refuses a call. Again on a known agent:
+  // a newer instance of this plugin brings the list up to date.
+  return fenceAgent(
+    agent,
+    sessionId === root ? TASK_HIDDEN_TOOLS : SUBAGENT_HIDDEN_TOOLS,
+    fenceLabel(sessionId === root ? "task" : "subagent", sessionId, root),
+    root,
   );
-  return true;
 }
 
 // ------------------------------------------------------------------ helpers
@@ -632,7 +656,7 @@ function isFolder(p: string): boolean {
   }
 }
 
-/** Who may give out work: the owner (or a turn with no WeChat sender, such as a reminder). */
+/** Who may give out work: the owner (or a turn with no WeChat sender: the desktop pet, a reminder). */
 function refusal(deps: { getAccount: () => ResolvedWeixinAccount | null; activeSender: () => string | undefined }): string | undefined {
   const owner = deps.getAccount()?.userId;
   const sender = deps.activeSender();
@@ -662,14 +686,14 @@ export type TaskModelConfig = { taskProvider: string; taskModel: string; taskEff
 
 /**
  * A new DSH task: a conversation in `cwd`, fenced, on the table, then `body`
- * with the footer as its first message (dispatch_task). `stage` says how far it
- * got when it fails.
+ * with the footer as its first message. dispatch_task and the inbox both start
+ * tasks here. `stage` says how far it got when it fails.
  */
 export async function startDshTask(
   ctx: Context,
   config: TaskModelConfig,
   table: TaskTable,
-  opts: { name: string; body: string; cwd: string; model?: TaskModel },
+  opts: { name: string; body: string; cwd: string; source?: TaskRecord["source"]; model?: TaskModel; ask?: string; from?: string },
 ): Promise<{ ok: true; task: TaskRecord } | { ok: false; stage: "start" | "send"; message: string }> {
   const id = table.nextId();
   const fullTitle = `任务 #${id}：${[...opts.name].slice(0, 40).join("")}`;
@@ -677,9 +701,12 @@ export async function startDshTask(
   const chosen = opts.model ?? configModel(config);
   let started;
   try {
+    // A default preset that runs code (PTC) is swapped for the standard one (tool-fence.ts).
+    const agentPreset = await fencedPreset(ctx, `task #${id}`);
     started = await startDshSession(ctx, {
       cwd: opts.cwd,
       title: fullTitle,
+      ...(agentPreset === undefined ? {} : { agentPreset }),
       ...(chosen === undefined ? {} : {
         provider: chosen.provider, model: chosen.model, ...(chosen.effort === undefined ? {} : { reasoningEffort: chosen.effort }),
       }),
@@ -698,6 +725,9 @@ export async function startDshTask(
   const task = table.put({
     id, title: fullTitle, computer: "mac", cwd: opts.cwd, sessionId: started.sessionId, status: "running", createdAt: now, updatedAt: now,
     ...(runsOn === undefined ? {} : { model: runsOn }),
+    ...(opts.ask === undefined ? {} : { ask: askOf(opts.ask) }),
+    ...(opts.from === undefined ? {} : { from: opts.from }),
+    ...(opts.source === undefined ? {} : { source: opts.source }),
   });
   let sent;
   try {
@@ -709,7 +739,7 @@ export async function startDshTask(
     table.put({ ...task, status: "failed", updatedAt: Date.now(), last: { kind: "failed", text: `要求没送进去：${sent.message}`, at: Date.now() } });
     return { ok: false, stage: "send", message: sent.message };
   }
-  logger.info(`tasks: #${id} dispatched to ${started.sessionId} in ${opts.cwd}`);
+  logger.info(`tasks: #${id} dispatched to ${started.sessionId} in ${opts.cwd}${opts.source === undefined ? "" : ` (from the ${opts.source.kind})`}`);
   return { ok: true, task };
 }
 
@@ -739,13 +769,21 @@ export async function relayToTask(
  * not "stopped without a report"), then its running turn and its in-process
  * subagents (out-of-process ones, Claude Code or Codex, run to their end; their
  * result can wake it, but a cancelled task does not report). A Codex task's
- * running process group.
+ * running process group, once its pid is known to still be that run
+ * (`unsure`: that could not be told, so nothing was stopped).
  */
-export function cancelTaskRun(ctx: Context, table: TaskTable, task: TaskRecord, reason: string): { stopped: boolean; helpers: number } {
+export async function cancelTaskRun(
+  ctx: Context, table: TaskTable, task: TaskRecord, reason: string,
+): Promise<{ stopped: boolean; helpers: number; unsure?: boolean }> {
   table.put({ ...task, status: "cancelled", updatedAt: Date.now() });
   if (task.agent === "codex") {
     const run = activeRun(task.codex);
-    return { stopped: run !== undefined && stopRun(run.pid), helpers: 0 };
+    if (run === undefined || task.codex === undefined) return { stopped: false, helpers: 0 };
+    const outcome = await stopRunChecked(run.pid, runFiles(task.codex.dir, run.n).last);
+    if (outcome === "unsure") {
+      logger.warn(`tasks: #${task.id}: could not tell whether pid ${String(run.pid)} is still its Codex run; left it running (${reason})`);
+    }
+    return { stopped: outcome === "stopped", helpers: 0, unsure: outcome === "unsure" };
   }
   const live = (sessionId: string): LiveTaskAgent | undefined => {
     try {
@@ -791,8 +829,13 @@ export type TaskToolDeps = {
   config: { taskProvider: string; taskModel: string; taskEffort: string; taskCodexModel?: string; taskCodexEffort?: string; codexBinary?: string };
   getAccount: () => ResolvedWeixinAccount | null;
   activeSender: () => string | undefined;
+  /** Where the running turn's request was written (TaskRecord.from); absent: not said. */
+  place?: () => string | undefined;
   table: () => TaskTable;
 };
+
+/** What dispatch_task answers in a round that was stopped before it started anything. */
+const STOPPED_BEFORE_DISPATCH = "这一轮已经停止，没有派出去。";
 
 /** Register dispatch_task, list_tasks, task_status, message_task and cancel_task on the WeChat bot's agent. */
 export function registerTaskTools(agentCtx: Context, deps: TaskToolDeps): void {
@@ -846,12 +889,15 @@ export function registerTaskTools(agentCtx: Context, deps: TaskToolDeps): void {
         },
       },
       output: { schema: RENDERED_TEXT, render: (_args, value) => [{ type: "text", text: value.summary }] },
-      async execute(args) {
+      async execute(args, exec) {
         const { title, instructions, folder, agent, model, effort } = args as {
           title?: string; instructions?: string; folder?: string; agent?: string; model?: string; effort?: string;
         };
         const why = refusal(deps);
         if (why !== undefined) return { ok: false, summary: why };
+        // The round was stopped (「停」 on WeChat, the stop button): nothing is dispatched (G3 review).
+        const stopped = (): boolean => (exec as { signal?: AbortSignal } | undefined)?.signal?.aborted === true;
+        if (stopped()) return { ok: false, summary: STOPPED_BEFORE_DISPATCH };
         const name = (title ?? "").trim();
         const body = (instructions ?? "").trim();
         if (name === "" || body === "") return { ok: false, summary: "标题和要求都要写，没有派出去。" };
@@ -859,17 +905,31 @@ export function registerTaskTools(agentCtx: Context, deps: TaskToolDeps): void {
         const table = deps.table();
         const id = table.nextId();
         const fullTitle = `任务 #${id}：${[...name].slice(0, 40).join("")}`;
+        let from: string | undefined;
+        try {
+          from = deps.place?.();
+        } catch {
+          from = undefined;
+        }
         if (agent === "codex") {
-          const sent = dispatchToCodex({ deps, table, id, name, fullTitle, cwd, body });
+          const sent = dispatchToCodex({ deps, table, id, name, fullTitle, cwd, body, ...(from === undefined ? {} : { from }) });
           const named = `${model ?? ""}${effort ?? ""}`.trim() !== "";
           return sent.ok && named ? { ...sent, summary: `${sent.summary}（Codex 用它自己的模型设置，model 和 effort 没用上。）` } : sent;
         }
         // Checked before anything starts: a wrong name costs no conversation and no number.
         const picked = await pickTaskModel(ctx, deps.config, model, effort);
         if (!picked.ok) return { ok: false, summary: `没派出去：${picked.message}。` };
-        const started = await startDshTask(ctx, deps.config, table, { name, body, cwd, ...(picked.pick === undefined ? {} : { model: picked.pick }) });
+        if (stopped()) return { ok: false, summary: STOPPED_BEFORE_DISPATCH };
+        const started = await startDshTask(ctx, deps.config, table, {
+          name, body, cwd, ask: body, ...(picked.pick === undefined ? {} : { model: picked.pick }), ...(from === undefined ? {} : { from }),
+        });
         if (!started.ok) {
           return { ok: false, summary: started.stage === "start" ? `没派出去：${started.message}` : `会话开好了，但要求没送进去：${started.message}` };
+        }
+        // Stopped while it started: what they stopped includes it, and no line of the stop could name it yet.
+        if (stopped()) {
+          await cancelTaskRun(ctx, table, started.task, `wechat: the round that dispatched task #${started.task.id} was stopped`).catch(() => undefined);
+          return { ok: false, summary: `这一轮已经停止；刚派出的 #${started.task.id} 已经取消。` };
         }
         return {
           ok: true,
@@ -969,8 +1029,14 @@ export function registerTaskTools(agentCtx: Context, deps: TaskToolDeps): void {
         const table = deps.table();
         const task = id === undefined ? undefined : table.get(id);
         if (task === undefined) return { ok: false, summary: "没有这个任务编号，用 list_tasks 看看有哪些。" };
-        const { stopped, helpers } = cancelTaskRun(ctx, table, task, `wechat: the owner cancelled task #${task.id}`);
+        const { stopped, helpers, unsure } = await cancelTaskRun(ctx, table, task, `wechat: the owner cancelled task #${task.id}`);
         if (task.agent === "codex") {
+          if (unsure) {
+            return {
+              ok: true,
+              summary: `#${task.id} 已取消，但 Codex 那一轮没去停：DSH 重启过，没能确认原来的进程号还是它，怕停错别的程序。它要是还在跑，跑完也不会回报。`,
+            };
+          }
           return { ok: true, summary: `#${task.id} 已取消${stopped ? "，Codex 正在跑的那一轮停了" : "（Codex 这会儿没在跑）"}。` };
         }
         return {
@@ -990,10 +1056,31 @@ type ReportSlot = { ctx: Context; deps: ReportDeps; registered: boolean };
 const SLOT = Symbol.for("clawbot.report-task");
 const slots = globalThis as unknown as Record<symbol, ReportSlot | undefined>;
 
-/** Tell the owner about a task (report or fallback): WeChat, and the bot's copy. */
+/**
+ * Who hears about a task that has a `source` (the inbox's, inbox.ts): it
+ * writes the report where the items asked and answers for the tool. Undefined
+ * from it, or no hook, and the report goes to the owner as for any task.
+ */
+export type TaskReportHook = (
+  ctx: Context, deps: ReportDeps, task: TaskRecord, kind: string, text: string,
+) => Promise<{ ok: boolean; summary: string } | undefined>;
+const REPORT_HOOK = Symbol.for("clawbot.task-report-hook");
+
+export function setTaskReportHook(hook: TaskReportHook | undefined): void {
+  (globalThis as unknown as Record<symbol, TaskReportHook | undefined>)[REPORT_HOOK] = hook;
+}
+
+/** Tell the owner about a task (report or fallback): WeChat, the desktop pet, the bot's copy; ledger origin `task`. */
 export async function tellOwner(
-  ctx: Context, deps: ReportDeps, task: TaskRecord, kind: string, text: string, heading?: string,
+  ctx: Context, deps: ReportDeps, task: TaskRecord, kind: string, text: string, heading?: string, detail?: string,
 ): Promise<{ ok: boolean; summary: string }> {
+  if (task.source !== undefined) {
+    const hook = (globalThis as unknown as Record<symbol, TaskReportHook | undefined>)[REPORT_HOOK];
+    if (hook !== undefined) {
+      const handled = await hook(ctx, deps, task, kind, text);
+      if (handled !== undefined) return handled;
+    }
+  }
   // `heading` says what happened when the kind's own label would not (an archived conversation is "stopped", not "finished").
   const label = heading ?? STATUS_LABEL[kind] ?? kind;
   // A question waits on the owner: say how to answer (the bot sees this too, in its copy, and relays with message_task).
@@ -1003,10 +1090,13 @@ export async function tellOwner(
     summary: `任务 #${task.id} ${label}：${[...text].slice(0, 60).join("")}`,
     source: "DSH",
     origin: task.title,
+    ledgerOrigin: "task",
+    // The error as the host gave it: only in the bot's copy (the owner reads failureLabel's words).
+    ...(detail === undefined ? {} : { detail }),
   });
   if (!outcome.ok) return { ok: false, summary: `没发出去：${outcome.message}` };
   if (outcome.deferred === true) return { ok: true, summary: outcome.message };
-  return { ok: true, summary: "已转给机主。" };
+  return { ok: true, summary: "已转给机主（微信和桌宠上都有）。" };
 }
 
 /**
@@ -1029,7 +1119,7 @@ export function registerReportTaskTool(ctx: Context, deps: ReportDeps): void {
     description:
       "Report on a task the WeChat bot handed to this conversation (its first message ends with 「任务编号 #N」): "
       + "when it is done, when it cannot go on, when the owner has to decide something, or (rarely) progress on a "
-      + "long one. The owner gets it on WeChat; do not also send it with notify_wechat. "
+      + "long one. The owner gets it on WeChat and the desktop pet; do not also send it with notify_wechat. "
       + "Only for the task this conversation was given.",
     parameters: {
       task_id: { type: "string", required: true, description: "The task number from the first message, e.g. 3." },
@@ -1062,11 +1152,16 @@ export function registerReportTaskTool(ctx: Context, deps: ReportDeps): void {
       if (body === "") return { ok: false, summary: "回报是空的，没有发。" };
       const paths = (files ?? "").split("\n").map((p) => p.trim()).filter((p) => p !== "");
       const full = paths.length === 0 ? body : `${body}\n文件：${paths.join("\n")}`;
-      reportedTurns().add(task.sessionId);
-      const now = Date.now();
-      table.put({ ...task, status: kind === "progress" ? "running" : kind, updatedAt: now, last: { kind, text: full, at: now } });
       try {
-        return await tellOwner(c, d, task, kind, full);
+        const told = await tellOwner(c, d, task, kind, full);
+        // Reported once it went out or was kept for later (audit A6): a report that was lost leaves the
+        // turn's end to say it did not report (watchTurnEnd), instead of nobody hearing anything.
+        if (told.ok) {
+          reportedTurns().add(task.sessionId);
+          const now = Date.now();
+          table.put({ ...(table.get(task.id) ?? task), status: kind === "progress" ? "running" : kind, updatedAt: now, last: { kind, text: full, at: now } });
+        }
+        return told;
       } catch (err) {
         logger.warn(`${REPORT_TOOL}: ${String(err).slice(0, 200)}`);
         return { ok: false, summary: `没发出去：${String(err).slice(0, 200)}` };
@@ -1090,6 +1185,22 @@ export function registerReportTaskTool(ctx: Context, deps: ReportDeps): void {
 // ---------------------------------------------------------------- the fallback
 
 const FAILED = new Set(["error", "max-tokens", "blocked"]);
+
+/** What a task's fallback offers when running it again may help: a missing report, a timeout, a busy server, no network. */
+const AGAIN = "回我一句，我让它接着做。";
+/** A turn one of DSH's checks would not let run (`blocked`): run again, it most likely meets the same check. */
+const BLOCKED_NEXT = "再让它做多半还是一样；可以在网页里打开它的会话看看原因，或者让我重新派一个。";
+
+/**
+ * What the owner can do about a task's failed turn: 「回我一句」 only where running it again may help.
+ * A used-up quota or a key that does not work fails the same way until the owner changes something.
+ */
+export function failedTaskNext(reason: unknown): string {
+  const code = (reason as { error?: { code?: unknown } } | undefined)?.error?.code;
+  if (code === "QUOTA" || code === "ACCOUNT_QUOTA") return "要接着做，先给这个模型充值，或者让我换个模型重新派。";
+  if (code === "INVALID_CREDENTIAL") return "要接着做，先在 DSH 里换一个能用的 key，或者让我换个模型重新派。";
+  return AGAIN;
+}
 
 /**
  * A task's turn that ends without a report is reported anyway: its last reply
@@ -1169,7 +1280,7 @@ export function onTaskSessionEvent(
       let lastReply = "";
       try {
         const messages = await readDshSession(ctx, sessionId);
-        // Only what it said in this turn: a turn refused before its first step said nothing (12-04 quoted an older one).
+        // Only what it said in this turn: a turn refused before its first step said nothing (it used to quote an older one).
         lastReply = [...(messages ?? [])].reverse().find((m) => m.role === "assistant" && saidInTurn(startedAt, m))?.text ?? "";
       } catch {
         lastReply = "";
@@ -1178,26 +1289,36 @@ export function onTaskSessionEvent(
       const kind = failed ? "failed" : "stopped";
       let heading: string | undefined;
       let why: string;
+      let detail: string | undefined;
+      // What the owner can do next. A missing report, or an error that may pass: one message to the bot
+      // (message_task) and it goes on.
+      let again = AGAIN;
       if (archived) {
         heading = "停了：会话被归档";
         why = "它的会话被归档了，DSH 停下了这一轮，也不会再让它跑。要接着做，先在网页里取消归档，再跟我说一声；或者我重新派一个";
+        again = "";
       } else if (ended === "aborted") {
         heading = "被停下了";
         why = "这一轮被停下了（网页里点了停止，或者别的东西停了它），它还没回报";
+        again = "";
       } else if (ended === "blocked") {
         // Blocked at its first step (the usual case) it did nothing; blocked later, it did say something.
-        why = said === "" ? "DSH 没让这一轮跑（blocked），什么都没做" : "DSH 中途没让这一轮接着跑（blocked）";
+        why = said === "" ? "DSH 没让它开始，什么都没做" : "DSH 中途没让它继续";
+        again = BLOCKED_NEXT;
       } else if (failed) {
-        why = `这一轮出错了（${String(reason?.error?.message ?? ended).slice(0, 80)}）`;
+        why = `出错了，${failureLabel(reason)}`;
+        detail = `出错原文：${String(reason?.error?.message ?? ended).slice(0, 200)}`;
+        again = failedTaskNext(reason);
+        logger.info(`tasks: #${now.id}'s turn failed: ${String(reason?.error?.message ?? ended).slice(0, 160)}`);
       } else {
-        why = "这一轮跑完了，但它没用 report_task 回报";
+        why = "这一轮做完了，但它没给我回话";
       }
-      const text = said === "" ? `${why}。` : `${why}。它最后说：${said}`;
+      const text = `${why}。${again}${said === "" ? "" : `它最后说：${said}`}`;
       const at = Date.now();
       deps.table().put({ ...now, status: kind, updatedAt: at, last: { kind, text, at } });
       if (archived || ended === "aborted") logger.info(`tasks: #${now.id}'s turn ended ${archived ? "in an archived conversation" : "aborted"}; telling the owner`);
       try {
-        await tellOwner(ctx, deps, now, kind, text, heading);
+        await tellOwner(ctx, deps, now, kind, text, heading, detail);
       } catch (err) {
         logger.warn(`tasks: telling the owner about #${now.id} failed: ${String(err).slice(0, 160)}`);
       }
@@ -1219,10 +1340,32 @@ export function setFallbackDelay(ms: number): void {
  * Only right after the process started: a plugin reload in a running DSH (the
  * host reloads this plugin in place) leaves its tasks alone.
  */
-export function resumeDshTasks(ctx: Context, deps: ReportDeps, opts: { afterMs?: number; uptimeLimitS?: number } = {}): void {
+export function resumeDshTasks(
+  ctx: Context,
+  deps: ReportDeps,
+  opts: { afterMs?: number; uptimeLimitS?: number; botElsewhere?: () => string | undefined; retryMs?: number; giveUpMs?: number } = {},
+): void {
   if (process.uptime() > (opts.uptimeLimitS ?? 180)) return;
-  const timer = setTimeout(() => {
+  const retryMs = opts.retryMs ?? 15_000;
+  // Long enough for a lock left by the DSH before this one to be taken over (monitor-lock.ts: 90 s at most).
+  const giveUpAt = Date.now() + (opts.afterMs ?? 30_000) + (opts.giveUpMs ?? 300_000);
+  let saidElsewhere: string | undefined;
+  const look = (): void => {
     void (async () => {
+      // Another DSH on this computer runs the WeChat bot (monitor-lock.ts): the tasks' conversations
+      // are that DSH's, so none of them is running here and every one would read as cut off. Looked at
+      // again until the lock is settled: a lock the DSH before this one left behind is taken over soon.
+      const elsewhere = opts.botElsewhere?.();
+      if (elsewhere !== undefined) {
+        if (Date.now() >= giveUpAt) {
+          logger.info(`tasks: ${elsewhere} runs the WeChat bot and its tasks; not checking them from this DSH`);
+          return;
+        }
+        if (saidElsewhere !== elsewhere) logger.info(`tasks: ${elsewhere} runs the WeChat bot for now; checking the tasks again in ${Math.round(retryMs / 1000)} s`);
+        saidElsewhere = elsewhere;
+        setTimeout(look, retryMs).unref?.();
+        return;
+      }
       for (const task of deps.table().list()) {
         if (task.agent === "codex" || task.status !== "running") continue;
         let live: { status?: string } | undefined;
@@ -1245,9 +1388,9 @@ export function resumeDshTasks(ctx: Context, deps: ReportDeps, opts: { afterMs?:
           logger.warn(`tasks: telling the owner about #${task.id} failed: ${String(err).slice(0, 160)}`);
         }
       }
-    })();
-  }, opts.afterMs ?? 30_000);
-  timer.unref?.();
+    })().catch((err: unknown) => logger.warn(`tasks: checking the tasks after a restart failed: ${String(err).slice(0, 160)}`));
+  };
+  setTimeout(look, opts.afterMs ?? 30_000).unref?.();
 }
 
 // ---------------------------------------------------------------- Codex tasks
@@ -1269,7 +1412,7 @@ function codexSettings(config: TaskToolDeps["config"]): { model?: string; effort
 
 /** dispatch_task(agent: codex): the first run of a new Codex thread in `cwd`. */
 function dispatchToCodex(opts: {
-  deps: TaskToolDeps; table: TaskTable; id: number; name: string; fullTitle: string; cwd: string; body: string;
+  deps: TaskToolDeps; table: TaskTable; id: number; name: string; fullTitle: string; cwd: string; body: string; from?: string;
 }): { ok: boolean; summary: string } {
   const { deps, table, id, name, fullTitle, cwd, body } = opts;
   if (!isFolder(cwd)) return { ok: false, summary: `没派出去：「${cwd}」不是一个已有的文件夹（要绝对路径）` };
@@ -1279,7 +1422,8 @@ function dispatchToCodex(opts: {
   const now = Date.now();
   table.put({
     id, title: fullTitle, computer: "mac", agent: "codex", cwd, sessionId: `codex:${id}`,
-    status: "running", createdAt: now, updatedAt: now, codex: { dir, runs: [started.run] },
+    status: "running", createdAt: now, updatedAt: now, codex: { dir, runs: [started.run] }, ask: askOf(body),
+    ...(opts.from === undefined ? {} : { from: opts.from }),
   });
   started.onExit((exit) => { void finishCodexRun(id, 1, exit); });
   logger.info(`tasks: #${id} dispatched to Codex in ${cwd}`);
@@ -1337,7 +1481,7 @@ function finishing(): Set<string> {
 
 /**
  * Run `n` of Codex task `id` ended: read what it did, update the task, and
- * tell the owner (report_task's path: WeChat and the bot's copy).
+ * tell the owner (report_task's path: WeChat, the desktop pet, the bot's copy).
  * Once per run. A cancelled task is only updated. `exit` is undefined when the
  * run ended while nobody watched (DSH was down).
  */
@@ -1353,6 +1497,13 @@ export async function finishCodexRun(id: number, n: number, exit: number | null 
       return;
     }
     const { ctx, deps } = slot;
+    // Another DSH on this computer runs the bot (monitor-lock.ts): it watches this run too and
+    // reports it; from here the owner could not be told, and the table would get the end twice.
+    const elsewhere = deps.unavailable?.();
+    if (elsewhere !== undefined) {
+      logger.info(`tasks: Codex run ${key} ended; left to the DSH that runs the bot`);
+      return;
+    }
     const table = deps.table();
     const task = table.get(id);
     const state = task?.codex;
@@ -1393,32 +1544,72 @@ function polling(): Set<string> {
 }
 
 /**
- * At start: Codex runs that were going when DSH stopped. One still running is
- * watched (its pid, every few seconds) until it ends; one that ended while DSH
- * was down is finished now. The runs keep going through a restart: they are
- * detached.
+ * At start, or when this DSH takes the bot over: Codex runs that were going
+ * when DSH stopped (or in the other DSH). One still running is watched (its
+ * pid, every few seconds) until it ends; one that ended meanwhile is finished
+ * now. The runs keep going through a restart: they are detached. Runs this
+ * process started itself are left to their exit (startedHere). A pid counts as the run only while its command line names the
+ * run's output file (proc-info.ts): after the restart it may belong to another
+ * program. Windows answers that in about a second, so between those checks
+ * (every `fullEvery`th poll) the watch looks at the pid alone. `here`: whether
+ * this DSH still does the bot's work; once another one does, it watches instead.
  */
-export function resumeCodexTasks(table: TaskTable, everyMs = 5000): void {
+export function resumeCodexTasks(
+  table: TaskTable,
+  everyMs = 5000,
+  opts: { here?: () => boolean; platform?: NodeJS.Platform; fullEvery?: number } = {},
+): void {
+  const platform = opts.platform ?? process.platform;
+  const fullEvery = Math.max(1, opts.fullEvery ?? (platform === "win32" ? 12 : 1));
   for (const task of table.list()) {
     if (task.agent !== "codex" || task.codex === undefined) continue;
     const run = activeRun(task.codex);
     if (run === undefined) continue;
     const key = `${task.id}:${run.n}`;
-    const last = runFiles(task.codex.dir, run.n).last;
-    if (!runAlive(run.pid, last)) {
-      void finishCodexRun(task.id, run.n, undefined);
-      continue;
-    }
     const watched = polling();
     if (watched.has(key)) continue;
     watched.add(key);
-    logger.info(`tasks: #${task.id}'s Codex run ${run.n} is still going (pid ${String(run.pid)}); watching it`);
-    const timer = setInterval(() => {
-      if (runAlive(run.pid, last)) return;
-      clearInterval(timer);
+    const last = runFiles(task.codex.dir, run.n).last;
+    // Started by this process (a plugin reload since, or this DSH running the bot again): its exit reports it.
+    if (startedHere(run.pid, last)) continue;
+    const id = task.id;
+    const ended = (): void => {
       watched.delete(key);
-      void finishCodexRun(task.id, run.n, undefined);
-    }, everyMs);
-    timer.unref?.();
+      void finishCodexRun(id, run.n, undefined);
+    };
+    void (async () => {
+      const first = await checkRun(run.pid, last, platform);
+      if (first === "gone" || first === "other") {
+        ended();
+        return;
+      }
+      logger.info(`tasks: #${id}'s Codex run ${run.n} ${first === "same" ? "is still going" : "may still be going (its command line could not be read)"} (pid ${String(run.pid)}); watching it`);
+      let polls = 0;
+      let busy = false;
+      const timer = setInterval(() => {
+        if (busy) return;
+        if (opts.here !== undefined && !opts.here()) {
+          clearInterval(timer);
+          watched.delete(key);
+          return;
+        }
+        busy = true;
+        polls += 1;
+        const look: Promise<RunCheck> = polls % fullEvery === 0
+          ? checkRun(run.pid, last, platform)
+          : Promise.resolve(pidExists(run.pid) ? "same" : "gone");
+        void look.then((now) => {
+          if (now === "same" || now === "unknown") return;
+          clearInterval(timer);
+          ended();
+        }).finally(() => {
+          busy = false;
+        });
+      }, everyMs);
+      timer.unref?.();
+    })().catch((err: unknown) => {
+      watched.delete(key);
+      logger.warn(`tasks: watching #${id}'s Codex run failed: ${String(err).slice(0, 160)}`);
+    });
   }
 }

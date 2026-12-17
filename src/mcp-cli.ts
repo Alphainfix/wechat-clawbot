@@ -5,7 +5,7 @@ import { ClawbotMcpClient, createClawbotMcpServer } from "./mcp-server.js";
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.includes("--help")) {
-    process.stdout.write("clawbot-mcp [--check]\nEnvironment: CLAWBOT_DSH_URL, CLAWBOT_MCP_TOKEN_FILE, CLAWBOT_STATE_DIR, DSH_HOME\n");
+    process.stdout.write("clawbot-mcp [--check]\nEnvironment: CLAWBOT_DSH_URL (default: the address in <state>/mcp-url, else http://127.0.0.1:3080), CLAWBOT_MCP_TOKEN_FILE, CLAWBOT_INBOX_TOKEN_FILE, CLAWBOT_STATE_DIR, DSH_HOME\n");
     return;
   }
   if (args.some((arg) => arg !== "--check")) throw new Error("Unknown option; use clawbot-mcp --help");
