@@ -9,7 +9,7 @@ It can also plan your days from the system calendar, create events for you, and 
 
 It uses WeChat's official **微信ClawBot** channel: just scan a QR code to log in.
 
-After nearly two months of development and real-world use, `wechat-clawbot` has become steadily more stable and economical, and the stable release **v1.0.0** came out on 10 October 2026, followed by **v2.0.0** on 17 December 2026.
+After nearly four months of development and real-world use, `wechat-clawbot` has become steadily more stable and economical, and the stable release **v1.0.0** came out on 10 October 2026, followed by **v2.0.0** on 17 December 2026.
 
 ## What it does
 
